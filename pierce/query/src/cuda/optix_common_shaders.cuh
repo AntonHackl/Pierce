@@ -6,8 +6,10 @@
 extern "C" __global__ void __miss__ms() {
 }
 
+#ifndef PIERCE_CUSTOM_ANYHIT
 extern "C" __global__ void __anyhit__ah() {
 }
+#endif
 
 extern "C" __global__ void __closesthit__ch() {
     const float t = optixGetRayTmax();

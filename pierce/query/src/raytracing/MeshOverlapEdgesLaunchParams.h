@@ -36,4 +36,5 @@ struct MeshOverlapEdgesLaunchParams {
     int overlap_max_iterations;
     unsigned int* raw_hit_counters;
     unsigned int* hash_insert_failed;
+    int collect_all_hits;
 };

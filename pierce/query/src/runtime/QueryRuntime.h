@@ -66,7 +66,7 @@ public:
         : launcher_(context_, ptx), budget_(std::move(provider)), retainHostGeometry_(retainHostGeometry) {}
     const ResidentPair& loadPair(const std::string& key, const std::string& a, const std::string& b);
     void unloadPair(const std::string& handle);
-    RuntimeResult queryPair(const std::string& handle);
+    RuntimeResult queryPair(const std::string& handle, bool collectAllHits = false);
     const ResidentPair& pair(const std::string& handle) const;
     const auto& pairs() const { return pairs_; }
     size_t datasetBytes() const;

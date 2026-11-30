@@ -1,4 +1,5 @@
 #include "../runtime/QueryRuntime.h"
+#include <fstream>
 #include "../raytracing/CandidatePairInputs.h"
 #include "../optix/OptixHelpers.h"
 #include <boost/geometry.hpp>
@@ -234,7 +235,7 @@ void run(char** args, int threads, bool parallelOnly) {
         Pairs sharedPairs, candidatePairs, parallelPairs;
         auto sharedRun = [&] {
             const auto wallStart = wallTimeMs();
-            auto result = shared.queryPair(resident.handle);
+            auto result = shared.queryPair(resident.handle, std::getenv("PIERCE_COMPARE_ALL_HITS") != nullptr);
             const auto wallEnd = wallTimeMs();
             sharedPairs.reserve(result.pairs.size());
             for (const auto& p : result.pairs) sharedPairs.emplace_back(p.object_id_mesh1,p.object_id_mesh2);
@@ -352,6 +353,14 @@ void run(char** args, int threads, bool parallelOnly) {
         };
         if (!parallelOnly) verify(candidatePairs,"Serial");
         if (threads > 1) verify(parallelPairs,"Parallel");
+        if (trial == 0) {
+            if (const auto* filename = std::getenv("PIERCE_COMPARE_PAIRS_OUTPUT")) {
+                std::ofstream stream(filename);
+                stream << "object_id_mesh1,object_id_mesh2\n";
+                for (const auto& [a, b] : sharedPairs) stream << a << ',' << b << '\n';
+                if (!stream) throw std::runtime_error("Could not write verified pairs.");
+            }
+        }
         if (trial >= 0 || trial == -12) std::cout << (trial < 0 ? "first-verified," : "verified,") << trial << ',' << sharedPairs.size() << std::endl;
     }
 }

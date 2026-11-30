@@ -122,7 +122,8 @@ int main(int argc, char** argv) {
                 runtime->loadPair(key, a, b);
             } else if (command == "query") {
                 if (!runtime) throw std::runtime_error("Load a pair before querying");
-                auto result = runtime->queryPair(request.get<std::string>("pairHandle"));
+                auto result = runtime->queryPair(request.get<std::string>("pairHandle"),
+                                                 request.get<bool>("collectAllHits", false));
                 if (request.get<bool>("includePairs", false)) query = std::move(result);
             } else if (command == "unload") {
                 if (!runtime) throw std::runtime_error("Pair is unloaded");

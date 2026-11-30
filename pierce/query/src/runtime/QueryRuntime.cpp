@@ -126,13 +126,14 @@ size_t QueryRuntime::datasetBytes() const {
     }
     return bytes;
 }
-RuntimeResult QueryRuntime::queryPair(const std::string& handle) {
+RuntimeResult QueryRuntime::queryPair(const std::string& handle, bool collectAllHits) {
     pair(handle);
     auto& resident = *pairs_.at(handle);
     budget_.begin();
     CUDA_CHECK(cudaDeviceSynchronize());
     const auto start = Clock::now();
     auto p1 = parameters(*resident.a, *resident.b, 0), p2 = parameters(*resident.b, *resident.a, 1);
+    p1.collect_all_hits = p2.collect_all_hits = collectAllHits;
     RuntimeResult result;
     const auto estimateStart = Clock::now();
     const auto estimated = estimateOverlapPairs(resident.a->geometry.grid, resident.b->geometry.grid,

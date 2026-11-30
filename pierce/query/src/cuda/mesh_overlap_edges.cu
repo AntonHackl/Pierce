@@ -1,6 +1,7 @@
 #include <optix_device.h>
 #include <cuda_runtime.h>
 #include <math.h>
+#define PIERCE_CUSTOM_ANYHIT
 #include "optix_common_shaders.cuh"
 
 #include "../raytracing/MeshOverlapEdgesLaunchParams.h"
@@ -69,6 +70,16 @@ __device__ void insert_hash_table_edges(int id1, int id2) {
     }
 }
 
+extern "C" __global__ void __anyhit__ah() {
+    const auto& params = mesh_overlap_edges_params;
+    int source = static_cast<int>(optixGetPayload_0());
+    int target = params.mesh2_triangle_to_object[optixGetPrimitiveIndex()];
+    if (params.swap_pair_order) insert_hash_table_edges(target, source);
+    else insert_hash_table_edges(source, target);
+    optixSetPayload_1(optixGetPayload_1() + 1);
+    optixIgnoreIntersection();
+}
+
 static __forceinline__ __device__ int trace_edge_multi_hits_edges(
     const float3& edgeStart,
     const float3& edgeEnd,
@@ -90,6 +101,15 @@ static __forceinline__ __device__ int trace_edge_multi_hits_edges(
     const float ray_tmax = nextafterf(edgeLength, INFINITY);
     float current_t_min = nextafterf(0.0f, ray_tmax);
     int hitsFound = 0;
+    if (mesh_overlap_edges_params.collect_all_hits) {
+        unsigned int source = static_cast<unsigned int>(sourceObjectId);
+        unsigned int hits = 0;
+        unsigned int unused = 0;
+        optixTrace(mesh_overlap_edges_params.mesh2_handle, edgeStart, dirNormalized,
+                   current_t_min, ray_tmax, 0.0f, OptixVisibilityMask(255),
+                   OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT, 0, 1, 0, source, hits, unused);
+        return hits;
+    }
     
     for (int iter = 0; iter < kMaxIterations; ++iter) {
         if (current_t_min > ray_tmax) break;
