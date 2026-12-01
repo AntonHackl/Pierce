@@ -51,29 +51,40 @@ ResidentDataset::ResidentDataset(OptixContext& context, DatasetVersion dataset, 
     const auto edgeBytes = checkedMultiply(loaded.edges.edgeStarts.size(), 2 * sizeof(float3) + sizeof(int));
     budget.check(checkedAdd(meshBytes, edgeBytes), "dataset_upload");
     uploader.upload(loaded);
+    budget.observe("mesh_uploaded");
     index.build(&budget);
+    budget.observe("bvh_built");
     budget.check(edgeBytes, "edge_upload");
     edges = PrecomputedEdgeData::uploadFromGeometry(loaded);
+    budget.observe("edges_uploaded");
     if (retainHostGeometry) geometry = std::move(loaded);
     else geometry.grid = std::move(loaded.grid);
 }
 ResidentDataset::~ResidentDataset() { PrecomputedEdgeData::freeEdgeData(edges); }
+Bytes ResidentDataset::vertexBytes() const { return checkedMultiply(uploader.getNumVertices(), sizeof(float3)); }
+Bytes ResidentDataset::indexBytes() const { return checkedMultiply(uploader.getNumIndices(), sizeof(uint3)); }
+Bytes ResidentDataset::triangleObjectBytes() const { return checkedMultiply(uploader.getNumTrianglesToObject(), sizeof(int)); }
+Bytes ResidentDataset::edgeEndpointBytes() const { return checkedMultiply(edges.num_edges, 2 * sizeof(float3)); }
+Bytes ResidentDataset::edgeObjectBytes() const {
+    return edges.d_source_object_ids ? checkedMultiply(edges.num_edges, sizeof(int)) : 0;
+}
 size_t ResidentDataset::allocatedBytes() const {
-    const auto mesh = checkedAdd(checkedMultiply(uploader.getNumVertices(), sizeof(float3)),
-        checkedAdd(checkedMultiply(uploader.getNumIndices(), sizeof(uint3)),
-                   checkedMultiply(uploader.getNumTrianglesToObject(), sizeof(int))));
-    return checkedAdd(mesh, checkedAdd(index.allocatedBytes(),
-        checkedMultiply(edges.num_edges, 2 * sizeof(float3) + sizeof(int))));
+    const auto mesh = checkedAdd(vertexBytes(), checkedAdd(indexBytes(), triangleObjectBytes()));
+    return checkedAdd(mesh, checkedAdd(bvhBytes(), checkedAdd(edgeEndpointBytes(), edgeObjectBytes())));
 }
 
 std::shared_ptr<ResidentDataset> QueryRuntime::loadDataset(DatasetVersion version) {
-    for (const auto& entry : pairs_) {
+    if (shareDatasets_) for (const auto& entry : pairs_) {
         const auto& pair = *entry.second;
         if (pair.a->version == version) return pair.a;
         if (pair.b->version == version) return pair.b;
     }
     ++reads_;
+    const auto start = Clock::now();
     auto dataset = std::make_shared<ResidentDataset>(context_, std::move(version), budget_, retainHostGeometry_);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    dataset->loadUs = elapsed(start);
+    dataset->serial = reads_;
     ++uploads_;
     ++builds_;
     return dataset;
@@ -135,17 +146,21 @@ RuntimeResult QueryRuntime::queryPair(const std::string& handle, bool collectAll
     auto p1 = parameters(*resident.a, *resident.b, 0), p2 = parameters(*resident.b, *resident.a, 1);
     p1.collect_all_hits = p2.collect_all_hits = collectAllHits;
     RuntimeResult result;
+    constexpr Bytes maxSlots = std::numeric_limits<int>::max();
+    constexpr Bytes statsBytes = (overlapRawHitShards + 1) * sizeof(unsigned int);
     const auto estimateStart = Clock::now();
+    EstimationMemory estimation;
     const auto estimated = estimateOverlapPairs(resident.a->geometry.grid, resident.b->geometry.grid,
-                                               0.001f, 0.8f, true, &budget_);
+                                               0.001f, 0.8f, true, &budget_, &estimation);
+    result.estimationScratchBytes = estimation.gpuScratchBytes;
+    result.statsBytes = statsBytes;
     result.estimatedPairCount = estimated;
     result.phaseTimings.estimationUs = elapsed(estimateStart);
 
-    constexpr Bytes maxSlots = std::numeric_limits<int>::max();
-    constexpr Bytes statsBytes = (overlapRawHitShards + 1) * sizeof(unsigned int);
     auto slots = estimated > 0 ? std::min<Bytes>(estimatedOverlapHashSlots(estimated), maxSlots) : 1025;
     p1.use_hash_table = p2.use_hash_table = 1;
     for (;;) {
+        ++result.hashAttempts;
         result.hashTableBytes = checkedMultiply(slots, sizeof(unsigned long long));
         budget_.check(checkedAdd(result.hashTableBytes, statsBytes), "query_hash_table");
         unsigned long long* table = nullptr;
@@ -160,6 +175,7 @@ RuntimeResult QueryRuntime::queryPair(const std::string& handle, bool collectAll
         p1.hash_table_size = p2.hash_table_size = slots;
         p1.hash_insert_failed = p2.hash_insert_failed = stats;
         p1.raw_hit_counters = p2.raw_hit_counters = stats + 1;
+        budget_.observe("query_hash_table_allocated");
 
         const auto traceStart = Clock::now();
         launcher_.launchMesh1ToMesh2(p1, p1.num_edges);
@@ -179,6 +195,7 @@ RuntimeResult QueryRuntime::queryPair(const std::string& handle, bool collectAll
         MeshQueryResult* output = nullptr;
         CUDA_CHECK(cudaMalloc(&output, result.resultBufferBytes));
         std::unique_ptr<MeshQueryResult, DeviceRelease> ownOutput(output);
+        budget_.observe("query_output_allocated");
         const auto compactStart = Clock::now();
         const int count = compact_hash_table_pairs(table, slots, output, static_cast<int>(slots));
         result.phaseTimings.compactionUs = elapsed(compactStart);
@@ -207,6 +224,9 @@ RuntimeResult QueryRuntime::queryPair(const std::string& handle, bool collectAll
     resident.resultBufferBytes = result.resultBufferBytes;
     resident.estimatedPairCount = result.estimatedPairCount;
     resident.hashTableBytes = result.hashTableBytes;
+    resident.estimationScratchBytes = result.estimationScratchBytes;
+    resident.statsBytes = result.statsBytes;
+    resident.hashAttempts = result.hashAttempts;
     return result;
 }
 }

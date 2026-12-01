@@ -56,6 +56,7 @@ void OptixAccelerationStructure::buildInternal(pierce::MemoryBudget* budget) {
 
     CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_tempBuffer_), gasSizes.tempSizeInBytes));
     CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_gasOutput_), gasSizes.outputSizeInBytes));
+    if (budget) budget->observe("bvh_build_allocated");
     
     tempSize_ = gasSizes.tempSizeInBytes;
     buildScratchBytes_ = tempSize_;

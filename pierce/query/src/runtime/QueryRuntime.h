@@ -26,8 +26,18 @@ struct ResidentDataset {
     GeometryUploader uploader;
     OptixAccelerationStructure index;
     EdgeMeshData edges;
+    Bytes serial = 0;
+    long long loadUs = 0;
     ResidentDataset(OptixContext& context, DatasetVersion version, MemoryBudget& budget, bool retainHostGeometry);
     ~ResidentDataset();
+    // Exact byte sizes passed to cudaMalloc for each resident buffer.
+    Bytes vertexBytes() const;
+    Bytes indexBytes() const;
+    Bytes triangleObjectBytes() const;
+    Bytes edgeEndpointBytes() const;
+    Bytes edgeObjectBytes() const;
+    Bytes bvhBytes() const { return index.allocatedBytes(); }
+    Bytes bvhBuildScratchBytes() const { return index.buildScratchBytes(); }
     size_t allocatedBytes() const;
 };
 struct QueryPhaseTimings {
@@ -39,6 +49,7 @@ struct RuntimeResult {
     QueryPhaseTimings phaseTimings;
     Bytes rawHitCount = 0, resultBufferBytes = 0;
     Bytes estimatedPairCount = 0, hashTableBytes = 0;
+    Bytes estimationScratchBytes = 0, statsBytes = 0, hashAttempts = 0;
 };
 struct ResidentPair {
     std::string key, handle, pathA, pathB;
@@ -46,6 +57,7 @@ struct ResidentPair {
     long long loadUs = 0;
     Bytes completedQueries = 0, resultCount = 0, rawHitCount = 0, resultBufferBytes = 0;
     Bytes estimatedPairCount = 0, hashTableBytes = 0;
+    Bytes estimationScratchBytes = 0, statsBytes = 0, hashAttempts = 0;
     long long queryExecutionUs = 0, benchmarkPhaseSumUs = 0;
     QueryPhaseTimings phaseTimings;
     size_t allocatedBytes() const { return a == b ? a->allocatedBytes() : checkedAdd(a->allocatedBytes(), b->allocatedBytes()); }
@@ -58,12 +70,17 @@ class QueryRuntime {
     MemoryBudget budget_;
     std::map<std::string, std::unique_ptr<ResidentPair>> pairs_;
     const bool retainHostGeometry_;
+    const bool shareDatasets_;
     std::shared_ptr<ResidentDataset> loadDataset(DatasetVersion version);
     const std::string identity_ = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     Bytes generation_ = 0, reads_ = 0, uploads_ = 0, builds_ = 0, queries_ = 0;
 public:
-    explicit QueryRuntime(const std::string& ptx, MemoryProvider provider = {}, bool retainHostGeometry = false)
-        : launcher_(context_, ptx), budget_(std::move(provider)), retainHostGeometry_(retainHostGeometry) {}
+    // With shareDatasets off, every pair loads its own copy of each file (memory profiling only).
+    explicit QueryRuntime(const std::string& ptx, MemoryProvider provider = {}, bool retainHostGeometry = false,
+                          bool shareDatasets = true)
+        : launcher_(context_, ptx), budget_(std::move(provider)), retainHostGeometry_(retainHostGeometry),
+          shareDatasets_(shareDatasets) {}
+    void setObservingMemory(bool observing) { budget_.setObserving(observing); }
     const ResidentPair& loadPair(const std::string& key, const std::string& a, const std::string& b);
     void unloadPair(const std::string& handle);
     RuntimeResult queryPair(const std::string& handle, bool collectAllHits = false);

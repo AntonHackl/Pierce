@@ -29,6 +29,8 @@ struct MemoryCheckpoint {
     std::string stage;
     Bytes required;
     MemorySnapshot memory;
+    // A budget check happens before an allocation; an observation is taken after it.
+    bool observed = false;
 };
 class MemoryBudgetExceeded : public std::runtime_error {
 public:
@@ -40,6 +42,7 @@ public:
 class MemoryBudget {
     MemoryProvider provider_;
     std::vector<MemoryCheckpoint> checkpoints_;
+    bool observing_ = false;
 public:
     explicit MemoryBudget(MemoryProvider provider = {}) : provider_(provider ? std::move(provider) : deviceMemory) {}
     MemorySnapshot snapshot() const { return provider_("status"); }
@@ -49,6 +52,11 @@ public:
         checkpoints_.push_back(point);
         if (required > point.memory.available()) throw MemoryBudgetExceeded(point);
     }
+    // Profiling only: record free device memory right after an allocation, so the low point is visible.
+    void observe(const std::string& stage) {
+        if (observing_) checkpoints_.push_back({stage, 0, provider_(stage), true});
+    }
+    void setObserving(bool observing) { observing_ = observing; }
     const std::vector<MemoryCheckpoint>& checkpoints() const { return checkpoints_; }
 };
 }
