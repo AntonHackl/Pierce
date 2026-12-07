@@ -85,6 +85,7 @@ static std::string pairJson(const pierce::ResidentPair& p) {
              << ",\"hashTableBytes\":" << p.hashTableBytes
              << ",\"estimationScratchBytes\":" << p.estimationScratchBytes
              << ",\"statsBytes\":" << p.statsBytes << ",\"hashAttempts\":" << p.hashAttempts
+             << ",\"sizedPairCount\":" << p.sizedPairCount
              << ",\"phaseTimingsUs\":{\"estimation\":" << p.phaseTimings.estimationUs
              << ",\"trace\":" << p.phaseTimings.traceUs
              << ",\"compaction\":" << p.phaseTimings.compactionUs
@@ -193,7 +194,8 @@ int main(int argc, char** argv) {
             } else if (command == "query") {
                 if (!runtime) throw std::runtime_error("Load a pair before querying");
                 auto result = runtime->queryPair(request.get<std::string>("pairHandle"),
-                                                 request.get<bool>("collectAllHits", false));
+                                                 request.get<bool>("collectAllHits", false),
+                                                 request.get<long long>("expectedPairCount", 0));
                 if (request.get<bool>("includePairs", false)) query = std::move(result);
             } else if (command == "unload") {
                 if (!runtime) throw std::runtime_error("Pair is unloaded");

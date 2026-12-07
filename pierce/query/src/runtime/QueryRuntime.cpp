@@ -137,7 +137,7 @@ size_t QueryRuntime::datasetBytes() const {
     }
     return bytes;
 }
-RuntimeResult QueryRuntime::queryPair(const std::string& handle, bool collectAllHits) {
+RuntimeResult QueryRuntime::queryPair(const std::string& handle, bool collectAllHits, long long expectedPairs) {
     pair(handle);
     auto& resident = *pairs_.at(handle);
     budget_.begin();
@@ -157,7 +157,9 @@ RuntimeResult QueryRuntime::queryPair(const std::string& handle, bool collectAll
     result.estimatedPairCount = estimated;
     result.phaseTimings.estimationUs = elapsed(estimateStart);
 
-    auto slots = estimated > 0 ? std::min<Bytes>(estimatedOverlapHashSlots(estimated), maxSlots) : 1025;
+    const long long sizedFor = expectedPairs > 0 ? expectedPairs : estimated;
+    result.sizedPairCount = sizedFor > 0 ? static_cast<Bytes>(sizedFor) : 0;
+    auto slots = sizedFor > 0 ? std::min<Bytes>(estimatedOverlapHashSlots(sizedFor), maxSlots) : 1025;
     p1.use_hash_table = p2.use_hash_table = 1;
     for (;;) {
         ++result.hashAttempts;
@@ -227,6 +229,7 @@ RuntimeResult QueryRuntime::queryPair(const std::string& handle, bool collectAll
     resident.estimationScratchBytes = result.estimationScratchBytes;
     resident.statsBytes = result.statsBytes;
     resident.hashAttempts = result.hashAttempts;
+    resident.sizedPairCount = result.sizedPairCount;
     return result;
 }
 }

@@ -4,6 +4,9 @@ The persistent worker uses the same grid-based estimator as the
 `pierce_overlap` CLI. Each query sizes a hash table from the estimate and
 traces edges in both directions, inserting unique object pairs during tracing.
 The worker grows the table and repeats the hash query if an insertion fails.
+A query may pass `expectedPairCount` to size the table for that many pairs
+instead; the estimator still runs and reports its value, and the result pairs
+are the same either way.
 The two-pass implementation remains available through `pierce_overlap_two_pass`.
 
 ## Ownership and API
@@ -37,7 +40,7 @@ Requests contain `version: 3`, a nonempty string `id`, and `command`:
 | Command | Additional request fields | Behavior |
 | --- | --- | --- |
 | `load` | `key`, `mesh1`, `mesh2` | Atomically register a pair, or reuse the same key/paths |
-| `query` | `pairHandle` | Query that pair's A/B collections |
+| `query` | `pairHandle`, optional `expectedPairCount` | Query that pair's A/B collections |
 | `unload` | `pairHandle` | Remove only that pair |
 | `status` | none | Observe registry, counters, memory, and allocation checkpoints |
 | `shutdown` | none | Release all resources and exit after replying |
@@ -49,7 +52,7 @@ counters, `runtimeInitializationUs`, explicitly owned dataset/runtime bytes,
 pairs are empty and memory is null. Each pair has `key`, `pairHandle`,
 `datasetLoadUs`, `datasetGpuBytes`, `completedQueries`, and nullable `lastResult`.
 The latter contains `resultCount`, `queryExecutionUs`, `benchmarkPhaseSumUs`,
-`estimatedPairCount`, `rawHitCount`, `hashTableBytes`, `resultBufferBytes`,
+`estimatedPairCount`, `sizedPairCount` (the count the table was sized for), `rawHitCount`, `hashTableBytes`, `resultBufferBytes`,
 and `phaseTimingsUs`. The phase timings report `estimation`, `trace`
 (including hash insertion and any retried launches), `compaction`, and
 `download` (including host result preparation and aggregation of hit counters).

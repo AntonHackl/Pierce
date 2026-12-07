@@ -50,6 +50,8 @@ struct RuntimeResult {
     Bytes rawHitCount = 0, resultBufferBytes = 0;
     Bytes estimatedPairCount = 0, hashTableBytes = 0;
     Bytes estimationScratchBytes = 0, statsBytes = 0, hashAttempts = 0;
+    // Pair count the hash table was sized for: a caller-supplied expectation, or else the estimate.
+    Bytes sizedPairCount = 0;
 };
 struct ResidentPair {
     std::string key, handle, pathA, pathB;
@@ -57,7 +59,7 @@ struct ResidentPair {
     long long loadUs = 0;
     Bytes completedQueries = 0, resultCount = 0, rawHitCount = 0, resultBufferBytes = 0;
     Bytes estimatedPairCount = 0, hashTableBytes = 0;
-    Bytes estimationScratchBytes = 0, statsBytes = 0, hashAttempts = 0;
+    Bytes estimationScratchBytes = 0, statsBytes = 0, hashAttempts = 0, sizedPairCount = 0;
     long long queryExecutionUs = 0, benchmarkPhaseSumUs = 0;
     QueryPhaseTimings phaseTimings;
     size_t allocatedBytes() const { return a == b ? a->allocatedBytes() : checkedAdd(a->allocatedBytes(), b->allocatedBytes()); }
@@ -83,7 +85,9 @@ public:
     void setObservingMemory(bool observing) { budget_.setObserving(observing); }
     const ResidentPair& loadPair(const std::string& key, const std::string& a, const std::string& b);
     void unloadPair(const std::string& handle);
-    RuntimeResult queryPair(const std::string& handle, bool collectAllHits = false);
+    // expectedPairs > 0 sizes the hash table for that many pairs instead of the estimate; the estimator still
+    // runs and reports its value. Results are identical either way; only the table size and retries change.
+    RuntimeResult queryPair(const std::string& handle, bool collectAllHits = false, long long expectedPairs = 0);
     const ResidentPair& pair(const std::string& handle) const;
     const auto& pairs() const { return pairs_; }
     size_t datasetBytes() const;
