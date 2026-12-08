@@ -331,7 +331,7 @@ int main(int argc, char** argv) {
     #endif
 
     std::cout << "Loading datasets..." << std::endl;
-    auto startAll = std::chrono::high_resolution_clock::now();
+    auto startAll = std::chrono::steady_clock::now();
     GeometryData dataA = RaySpace::IO::readBinaryFile(fileA);
     GeometryData dataB = RaySpace::IO::readBinaryFile(fileB);
 
@@ -400,7 +400,7 @@ int main(int argc, char** argv) {
     if(root) assign_objects(root, ptrsB);
 
     std::cout << "Executing Join..." << std::endl;
-    auto startQuery = std::chrono::high_resolution_clock::now();
+    auto startQuery = std::chrono::steady_clock::now();
 
     std::vector<std::pair<int, int>> candidates;
     if (root) {
@@ -500,7 +500,7 @@ int main(int argc, char** argv) {
     }
     #endif
 
-    auto endAll = std::chrono::high_resolution_clock::now();
+    auto endAll = std::chrono::steady_clock::now();
     uint64_t queryTimeUs = std::chrono::duration_cast<std::chrono::microseconds>(endAll - startQuery).count();
     
     std::cout << "Total Time: " << std::chrono::duration<double>(endAll - startAll).count() << "s" << std::endl;
