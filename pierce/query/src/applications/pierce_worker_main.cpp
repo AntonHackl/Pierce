@@ -88,6 +88,8 @@ static std::string pairJson(const pierce::ResidentPair& p) {
              << ",\"sizedPairCount\":" << p.sizedPairCount
              << ",\"phaseTimingsUs\":{\"estimation\":" << p.phaseTimings.estimationUs
              << ",\"trace\":" << p.phaseTimings.traceUs
+             << ",\"traceAToB\":" << p.phaseTimings.traceAToBUs
+             << ",\"traceBToA\":" << p.phaseTimings.traceBToAUs
              << ",\"compaction\":" << p.phaseTimings.compactionUs
              << ",\"download\":" << p.phaseTimings.downloadUs << "}}";
     out << "}";
