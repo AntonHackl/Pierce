@@ -42,6 +42,8 @@ struct ResidentDataset {
 };
 struct QueryPhaseTimings {
     long long estimationUs = 0, traceUs = 0, compactionUs = 0, downloadUs = 0;
+    // The two launches within traceUs: edges of A against B's triangles, then edges of B against A's.
+    long long traceAToBUs = 0, traceBToAUs = 0;
 };
 struct RuntimeResult {
     std::vector<MeshQueryResult> pairs;

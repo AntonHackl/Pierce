@@ -179,9 +179,13 @@ RuntimeResult QueryRuntime::queryPair(const std::string& handle, bool collectAll
         p1.raw_hit_counters = p2.raw_hit_counters = stats + 1;
         budget_.observe("query_hash_table_allocated");
 
+        // Each launch synchronizes before it returns, so the two directions are timed one after the other.
         const auto traceStart = Clock::now();
         launcher_.launchMesh1ToMesh2(p1, p1.num_edges);
+        result.phaseTimings.traceAToBUs += elapsed(traceStart);
+        const auto traceBToAStart = Clock::now();
         launcher_.launchMesh2ToMesh1(p2, p2.num_edges);
+        result.phaseTimings.traceBToAUs += elapsed(traceBToAStart);
         unsigned int failed = 0;
         CUDA_CHECK(cudaMemcpy(&failed, stats, sizeof(failed), cudaMemcpyDeviceToHost));
         result.phaseTimings.traceUs += elapsed(traceStart);
