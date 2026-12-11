@@ -99,7 +99,7 @@ version-4-only field (`predicate`, `containment`, `offset`, `maskA`, `maskB`, `i
 
 A field the protocol names but this build cannot run yet fails with `code: "not_available"` (the request is
 validated first). `status.capabilities` lists what this build runs:
-`{"predicates": ["overlap"], "directions": true, "masks": false, "offset": false, "sweep": false,
+`{"predicates": ["overlap"], "directions": true, "masks": true, "offset": false, "sweep": false,
 "pairHits": false, "flags": true}`. `predicates` containing `containment` is the containment capability.
 `status.protocolVersions` is `[3, 4]`. Both appear in version-4 replies only.
 
@@ -114,14 +114,54 @@ In version-4 replies, a pair's non-null `lastResult` also has:
 | --- | --- |
 | `predicate` | The predicate the query ran |
 | `directions` | `both`, `aToB` or `bToA` |
-| `activeEdges` | `[a, b]`: edge rays launched from A (against B) and from B (against A); 0 for a direction not traced |
+| `program` | `plain` (the unrestricted program) or `extended` (a restricted query, see Masks) |
+| `selectedObjects` | `[a, b]`: objects selected on each side (the dataset's object count without a mask) |
+| `sourceSelection` | `[aToB, bToA]`: `all`, `list` or `mask`, how each direction picked its source edges (see Masks) |
+| `activeEdges` | `[a, b]`: edges that traced a ray from A (against B) and from B (against A); 0 for a direction not traced |
 | `rawHitsByDirection` | `[a, b]` raw hits per direction, when a single direction was traced; `null` for `both` |
+
+`phaseTimingsUs` gains `masks` (0 without masks). Each dataset in `datasets` gains `objectCount`.
 
 Both directions share one set of raw-hit counters, so a `both` query reports only their sum (`rawHitCount`);
 splitting them would add work to the plain query. The per-direction counts come from the single-direction
 queries.
 
 The version-4 command `sweep` (one request, many offsets) is named but not available in this build.
+
+### Masks
+
+`maskA` and `maskB` restrict a query to selected objects of A and B. A mask is the base64 encoding of a byte
+string in which object `o` is bit `o % 8` of byte `o // 8` (numpy: `packbits(selected, bitorder="little")`).
+It must have at least `ceil(objectCount / 8)` bytes for its dataset (`datasets[].objectCount` in status);
+bits at or past `objectCount` are ignored. Objects are the dataset's object ids `0 .. objectCount - 1`; an id
+with no triangles (an empty skin side, say) can be selected and simply finds nothing. Masks are uploaded with
+every query (a few KB); nothing is cached between queries.
+
+The result of a masked query equals the unmasked result filtered to pairs whose A object is selected in
+`maskA` and whose B object is selected in `maskB`, exactly: both directions apply both masks.
+
+- **Source masks skip rays.** A's edges trace only from selected A objects, B's only from selected B objects.
+  At load the worker counts each object's edges (the object -> edges index, kept on the host, not GPU memory);
+  `activeEdges` sums those counts over the selection. A selection with fewer than half of its side's edges is
+  compacted on the device into a list of edge indices in their stored, spatial order, and the launch covers
+  only those (`sourceSelection: "list"`); this costs one pass over that side's edges (about 1–2.5 ms on the
+  10–23 million edges of a services discipline, RTX 5070 Laptop) plus a temporary list. A denser selection
+  launches every edge and returns before tracing on unselected ones (`"mask"`), which costs no list.
+- **Target masks only filter hits.** A hit on an unselected target object is ignored without being inserted
+  or counted in `rawHitCount`, but traversal has already visited those triangles: a target mask does not prune
+  the BVH, and a query restricted on its target side is not proportionally faster.
+- A mask that selects every object of its side counts as no mask. With no restricting mask, the query runs the
+  plain program, exactly as an unmasked query. With one, both directions run the extended program, a second
+  OptiX pipeline built from the same module whose raygen reads the edge list or source mask and whose any-hit
+  checks the target mask; the plain program's code is unchanged. The masks phase (`phaseTimingsUs.masks`,
+  inside `queryExecutionUs` and `benchmarkPhaseSumUs`) covers counting the selection, uploading the masks and
+  compacting edge lists.
+- A direction with no selected source edge, or no selected target object, cannot find a pair and is not traced
+  (its `activeEdges` is 0). `directions` combines with masks.
+- Sizing is unchanged: for an unshifted query, the unmasked result's count is an exact upper bound on a masked
+  result, so `expectedPairCount` set to it never regrows the table.
+- A mask of the wrong length, or text that is not base64, is rejected (`native_error`). The masks, edge
+  lists and selection scratch are budget-checked as stage `query_masks` and freed after the query.
 
 ## Memory checks
 
@@ -141,7 +181,10 @@ CUDA allocation errors retain the existing fatal-process behavior.
 ## Verification
 
 `pierce_runtime_verify a.pre b.pre baseline.csv zero.pre` checks the fixed small
-cube workload, 100 full-pair comparisons, single-direction runs whose union equals the full result, reloads, failure paths, underestimated queries that require hash growth, and zero results.
+cube workload, 100 full-pair comparisons, single-direction runs whose union equals the full result, masked
+queries equal to the filtered full result (source and target masks alone and together, single directions,
+a forced regrow, list and bitmask source selection, a full mask running the plain program, an empty mask, a
+wrong-sized mask), reloads, failure paths, underestimated queries that require hash growth, and zero results.
 
 `pierce_multi_verify small-a small-b large-a large-b small.csv large.csv` checks
 100 alternating full-pair comparisons, independent pair lifetimes, exactly four

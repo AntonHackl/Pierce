@@ -10,6 +10,7 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <vector>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -61,9 +62,11 @@ static std::string hostMemoryJson() {
     out << "{\"peakBytes\":" << peak << ",\"currentBytes\":" << current << "}";
     return out.str();
 }
-static std::string datasetJson(const pierce::ResidentDataset& d) {
+static std::string datasetJson(const pierce::ResidentDataset& d, int version) {
     std::ostringstream out;
-    out << "{\"serial\":" << d.serial << ",\"path\":" << quote(d.version.path.string())
+    out << "{\"serial\":" << d.serial;
+    if (version >= 4) out << ",\"objectCount\":" << d.objectCount;
+    out << ",\"path\":" << quote(d.version.path.string())
         << ",\"loadUs\":" << d.loadUs
         << ",\"vertexBytes\":" << d.vertexBytes() << ",\"indexBytes\":" << d.indexBytes()
         << ",\"triangleObjectBytes\":" << d.triangleObjectBytes()
@@ -74,6 +77,9 @@ static std::string datasetJson(const pierce::ResidentDataset& d) {
 }
 static const char* directionName(pierce::TraceDirections d) {
     return d == pierce::TraceDirections::AToB ? "aToB" : d == pierce::TraceDirections::BToA ? "bToA" : "both";
+}
+static const char* selectionName(pierce::SourceSelection s) {
+    return s == pierce::SourceSelection::List ? "list" : s == pierce::SourceSelection::Mask ? "mask" : "all";
 }
 static std::string pairJson(const pierce::ResidentPair& p, int version) {
     std::ostringstream out;
@@ -95,12 +101,18 @@ static std::string pairJson(const pierce::ResidentPair& p, int version) {
              << ",\"traceAToB\":" << p.phaseTimings.traceAToBUs
              << ",\"traceBToA\":" << p.phaseTimings.traceBToAUs
              << ",\"compaction\":" << p.phaseTimings.compactionUs
-             << ",\"download\":" << p.phaseTimings.downloadUs << '}';
+             << ",\"download\":" << p.phaseTimings.downloadUs;
+    if (p.completedQueries && version >= 4) out << ",\"masks\":" << p.phaseTimings.masksUs;
+    if (p.completedQueries) out << '}';
     if (p.completedQueries && version >= 4) {
         // Per-direction raw hits are only known when one direction was traced: both directions share
         // one set of counters, and splitting them would add work to the plain query.
         out << ",\"predicate\":\"overlap\",\"directions\":\"" << directionName(p.directions)
-            << "\",\"activeEdges\":[" << p.activeEdgesAToB << ',' << p.activeEdgesBToA << "],\"rawHitsByDirection\":";
+            << "\",\"program\":\"" << (p.extendedProgram ? "extended" : "plain")
+            << "\",\"selectedObjects\":[" << p.selectedObjectsA << ',' << p.selectedObjectsB
+            << "],\"sourceSelection\":[\"" << selectionName(p.sourceSelectionAToB) << "\",\""
+            << selectionName(p.sourceSelectionBToA)
+            << "\"],\"activeEdges\":[" << p.activeEdgesAToB << ',' << p.activeEdgesBToA << "],\"rawHitsByDirection\":";
         if (p.directions == pierce::TraceDirections::AToB) out << '[' << p.rawHitCount << ",0]";
         else if (p.directions == pierce::TraceDirections::BToA) out << "[0," << p.rawHitCount << ']';
         else out << "null";
@@ -111,7 +123,7 @@ static std::string pairJson(const pierce::ResidentPair& p, int version) {
 }
 // What this build runs under protocol 4. A request for anything else fails with code not_available.
 static const char* capabilitiesJson() {
-    return "{\"predicates\":[\"overlap\"],\"directions\":true,\"masks\":false,\"offset\":false,"
+    return "{\"predicates\":[\"overlap\"],\"directions\":true,\"masks\":true,\"offset\":false,"
            "\"sweep\":false,\"pairHits\":false,\"flags\":true}";
 }
 static std::string statusJson(pierce::QueryRuntime* runtime, long long initializationUs, int version,
@@ -142,7 +154,7 @@ static std::string statusJson(pierce::QueryRuntime* runtime, long long initializ
             if (!listed.insert(dataset).second) continue;
             if (!first) out << ',';
             first = false;
-            out << datasetJson(*dataset);
+            out << datasetJson(*dataset, version);
         }
     }
     out << "],\"checkpoints\":[";
@@ -217,6 +229,49 @@ static pierce::TraceDirections parseDirections(const boost::property_tree::ptree
     return directions == "aToB" ? pierce::TraceDirections::AToB :
            directions == "bToA" ? pierce::TraceDirections::BToA : pierce::TraceDirections::Both;
 }
+static std::vector<unsigned char> decodeBase64(const std::string& text, const std::string& name) {
+    static const std::string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if (text.size() % 4) throw std::runtime_error(name + " is not base64 (length is not a multiple of 4)");
+    std::vector<unsigned char> out;
+    out.reserve(text.size() / 4 * 3);
+    for (size_t i = 0; i < text.size(); i += 4) {
+        unsigned int value = 0;
+        int padding = 0;
+        for (size_t j = 0; j < 4; ++j) {
+            const char c = text[i + j];
+            unsigned int digit = 0;
+            if (c == '=' && i + 4 == text.size() && j >= 2) ++padding;
+            else if (padding) throw std::runtime_error(name + " is not base64 (misplaced padding)");
+            else {
+                const auto found = alphabet.find(c);
+                if (found == std::string::npos) throw std::runtime_error(name + " is not base64");
+                digit = static_cast<unsigned int>(found);
+            }
+            value = value << 6 | digit;
+        }
+        out.push_back(static_cast<unsigned char>(value >> 16));
+        if (padding < 2) out.push_back(static_cast<unsigned char>(value >> 8 & 0xff));
+        if (padding < 1) out.push_back(static_cast<unsigned char>(value & 0xff));
+    }
+    return out;
+}
+// A mask is base64 of a byte string in which object o is bit (o % 8) of byte o / 8 (numpy:
+// packbits(selected, bitorder="little")). It must cover every object of its dataset; bits past the dataset's
+// object count are ignored.
+static std::optional<pierce::ObjectMask> parseMask(const boost::property_tree::ptree& request, const char* field,
+                                                   const pierce::ResidentDataset& dataset) {
+    const auto text = request.get_optional<std::string>(field);
+    if (!text) return std::nullopt;
+    const auto bytes = decodeBase64(*text, field);
+    const size_t objects = static_cast<size_t>(dataset.objectCount);
+    if (bytes.size() < (objects + 7) / 8)
+        throw std::runtime_error(std::string(field) + " has " + std::to_string(bytes.size()) + " bytes; the dataset has " +
+                                 std::to_string(objects) + " objects and needs " + std::to_string((objects + 7) / 8));
+    pierce::ObjectMask mask((objects + 31) / 32, 0);
+    for (size_t object = 0; object < objects; ++object)
+        if (bytes[object >> 3] >> (object & 7) & 1) mask[object >> 5] |= 1u << (object & 31);
+    return mask;
+}
 // Protocol-4 query options this build does not run yet are named, validated, and refused as not_available.
 static void checkVersion4Options(const boost::property_tree::ptree& request) {
     const auto predicate = request.get<std::string>("predicate", "overlap");
@@ -229,7 +284,6 @@ static void checkVersion4Options(const boost::property_tree::ptree& request) {
     }
     if (predicate != "overlap") throw NotAvailable("The " + predicate + " predicate is not available in this build");
     if (request.count("offset")) throw NotAvailable("offset is not available in this build");
-    if (request.count("maskA") || request.count("maskB")) throw NotAvailable("Masks are not available in this build");
     if (request.count("collectPairHits")) throw NotAvailable("collectPairHits is not available in this build");
 }
 int main(int argc, char** argv) {
@@ -286,14 +340,22 @@ int main(int argc, char** argv) {
                 initialize();
             } else if (command == "query") {
                 if (!runtime) throw std::runtime_error("Load a pair before querying");
-                const auto directions = parseDirections(request);
+                pierce::QueryOptions options;
+                options.directions = parseDirections(request);
+                options.collectAllHits = request.get<bool>("collectAllHits", false);
+                options.expectedPairs = request.get<long long>("expectedPairCount", 0);
+                const auto handle = request.get<std::string>("pairHandle");
+                std::optional<pierce::ObjectMask> maskA, maskB;
                 if (version >= 4) {
                     checkVersion4Options(request);
                     includeFlags = request.get<bool>("includeFlags", false);
+                    const auto& resident = runtime->pair(handle);
+                    maskA = parseMask(request, "maskA", *resident.a);
+                    maskB = parseMask(request, "maskB", *resident.b);
+                    if (maskA) options.maskA = &*maskA;
+                    if (maskB) options.maskB = &*maskB;
                 }
-                auto result = runtime->queryPair(request.get<std::string>("pairHandle"),
-                                                 request.get<bool>("collectAllHits", false),
-                                                 request.get<long long>("expectedPairCount", 0), directions);
+                auto result = runtime->queryPair(handle, options);
                 if (request.get<bool>("includePairs", false)) query = std::move(result);
             } else if (command == "sweep") {
                 if (version < 4) throw std::runtime_error("Unknown command");
