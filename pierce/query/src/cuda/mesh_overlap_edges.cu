@@ -277,7 +277,10 @@ extern "C" __global__ void __raygen__mesh_overlap_edges_ext() {
     const int edgeIdx = params.edge_list ? params.edge_list[lane] : lane;
     const int source = params.edge_source_object_ids[edgeIdx];
     if (params.source_mask && !((params.source_mask[source >> 5] >> (source & 31)) & 1u)) return;
-    const int totalHits = trace_edge_ext(params.edge_starts[edgeIdx], params.edge_ends[edgeIdx], source);
+    // A move translates the source edges; the target's BVH stays where it was built.
+    const float3 start = params.edge_starts[edgeIdx], end = params.edge_ends[edgeIdx], move = params.origin_offset;
+    const int totalHits = trace_edge_ext(make_float3(start.x + move.x, start.y + move.y, start.z + move.z),
+                                         make_float3(end.x + move.x, end.y + move.y, end.z + move.z), source);
     if (totalHits && params.raw_hit_counters) {
         atomicAdd(&params.raw_hit_counters[lane & (overlapRawHitShards - 1)], totalHits);
     }

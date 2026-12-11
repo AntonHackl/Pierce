@@ -3,6 +3,7 @@
 #include "../ptx_utils.h"
 #include <fstream>
 #include <iostream>
+#include <algorithm>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -17,6 +18,43 @@ static Pairs pairs(const pierce::RuntimeResult& result) {
     for (const auto& pair : result.pairs) out.emplace(pair.object_id_mesh1, pair.object_id_mesh2);
     require(out.size() == result.pairs.size(), "Duplicate results");
     return out;
+}
+// Axis-aligned boxes as a prepared dataset: 12 triangles and the 18 unique edges of each box, no grid.
+struct Box { int object; float3 low, high; };
+static GeometryData boxes(const std::vector<Box>& list) {
+    static const int faces[12][3] = {{0, 2, 1}, {1, 2, 3}, {4, 5, 6}, {5, 7, 6}, {0, 1, 4}, {1, 5, 4},
+                                     {2, 6, 3}, {3, 6, 7}, {0, 4, 2}, {2, 4, 6}, {1, 3, 5}, {3, 7, 5}};
+    GeometryData g;
+    for (const auto& box : list) {
+        const auto base = static_cast<unsigned int>(g.vertices.size());
+        for (int i = 0; i < 8; ++i)
+            g.vertices.push_back(make_float3(i & 1 ? box.high.x : box.low.x, i & 2 ? box.high.y : box.low.y,
+                                             i & 4 ? box.high.z : box.low.z));
+        std::set<std::pair<unsigned int, unsigned int>> edges;
+        for (const auto& face : faces) {
+            g.indices.push_back(make_uint3(base + face[0], base + face[1], base + face[2]));
+            g.triangleToObject.push_back(box.object);
+            for (int k = 0; k < 3; ++k) {
+                const unsigned int u = base + face[k], v = base + face[(k + 1) % 3];
+                edges.insert({std::min(u, v), std::max(u, v)});
+            }
+        }
+        for (const auto& [u, v] : edges) {
+            g.edges.edgeStarts.push_back(g.vertices[u]);
+            g.edges.edgeEnds.push_back(g.vertices[v]);
+            g.edges.sourceObjectIds.push_back(box.object);
+        }
+    }
+    g.totalTriangles = g.indices.size();
+    return g;
+}
+// A copy of a dataset moved by dx along x, in float32 like the worker's offset.
+static GeometryData translated(GeometryData g, float dx) {
+    for (auto& vertex : g.vertices) vertex.x += dx;
+    for (auto& edge : g.edges.edgeStarts) edge.x += dx;
+    for (auto& edge : g.edges.edgeEnds) edge.x += dx;
+    g.grid.hasGrid = false;
+    return g;
 }
 static size_t freeBytes() {
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -187,8 +225,75 @@ int main(int argc, char** argv) {
         runtime.loadPair("small", argv[1], argv[4]);
         require(runtime.queryPair(runtime.pairs().begin()->second->handle).pairs.empty(), "Zero fixture returned pairs");
         runtime.unloadPair(runtime.pairs().begin()->first);
+        const std::string fixtures = argv[4];
+        auto write = [&](const std::string& suffix, const GeometryData& g) {
+            require(RaySpace::IO::writeBinaryFile(fixtures + suffix, g), "Could not write a fixture");
+            return fixtures + suffix;
+        };
+        auto handleOf = [&](const std::string& key) {
+            for (const auto& entry : runtime.pairs()) if (entry.second->key == key) return entry.second->handle;
+            throw std::runtime_error("Missing pair " + key);
+        };
+        {
+            // Offsets equal a translated copy, away from contact. The cube workload with B shifted by +10000 in x
+            // (the zero fixture): moving A by the same offset restores every pair, as does a translated copy of A.
+            runtime.loadPair("shifted", argv[1], argv[4]);
+            pierce::QueryOptions move;
+            move.offset = make_float3(10000.0f, 0.0f, 0.0f);
+            move.expectedPairs = expected.size();
+            const auto moved = runtime.queryPair(handleOf("shifted"), move);
+            require(pairs(moved) == expected && moved.extendedProgram && moved.offset.x == 10000.0f,
+                    "Moving A by the shift did not restore the cube pairs");
+            const auto movedA = write(".moved-a.pre", translated(RaySpace::IO::readBinaryFile(argv[1]), 10000.0f));
+            runtime.loadPair("translated", movedA, argv[4]);
+            require(pairs(runtime.queryPair(handleOf("translated"), false, expected.size())) == expected,
+                    "The translated copy of A differs from the cube pairs");
+            runtime.unloadPair(handleOf("shifted"));
+            runtime.unloadPair(handleOf("translated"));
+
+            // Two boxes 0.5 apart along x: A = [0,1]^3, B = [1.5,2.5] x [0.25,0.75]^2. Moving A by d + s/2 = 1
+            // overlaps half of B; by d - eps = 0.49 (or past B, 2.6, or away, -1) finds nothing. Each offset query
+            // equals the plain query on A translated by the same amount, in both directions together and apart.
+            const GeometryData boxA = boxes({{0, make_float3(0, 0, 0), make_float3(1, 1, 1)}});
+            const auto pathA = write(".box-a.pre", boxA);
+            const auto pathB = write(".box-b.pre", boxes({{0, make_float3(1.5f, 0.25f, 0.25f), make_float3(2.5f, 0.75f, 0.75f)}}));
+            runtime.loadPair("boxes", pathA, pathB);
+            for (const float dx : {1.0f, 0.49f, 2.6f, -1.0f, 0.75f, 2.25f}) {
+                pierce::QueryOptions options;
+                options.offset = make_float3(dx, 0.0f, 0.0f);
+                options.expectedPairs = 1;
+                const auto movedPairs = pairs(runtime.queryPair(handleOf("boxes"), options));
+                options.directions = pierce::TraceDirections::AToB;
+                auto union_ = pairs(runtime.queryPair(handleOf("boxes"), options));
+                options.directions = pierce::TraceDirections::BToA;
+                const auto bToA = pairs(runtime.queryPair(handleOf("boxes"), options));
+                union_.insert(bToA.begin(), bToA.end());
+                const auto copy = write(".box-a-moved.pre", translated(boxA, dx));
+                runtime.loadPair("boxes-translated", copy, pathB);
+                const auto translatedPairs = pairs(runtime.queryPair(handleOf("boxes-translated"), false, 1));
+                runtime.unloadPair(handleOf("boxes-translated"));
+                const bool overlaps = dx > 0.5f && dx < 2.5f;
+                require(movedPairs == translatedPairs && union_ == movedPairs &&
+                        movedPairs.size() == (overlaps ? 1u : 0u), "A box offset differs from its translated copy");
+            }
+            runtime.unloadPair(handleOf("boxes"));
+        }
+        {
+            // A needle through a slab is found from the needle's edges only: the slab's edges (its rim and face
+            // diagonals) never reach the needle, which stands off both diagonals.
+            const auto slab = write(".slab.pre", boxes({{0, make_float3(0, 0, 0), make_float3(10, 10, 0.2f)}}));
+            const auto needle = write(".needle.pre", boxes({{0, make_float3(2.95f, 4.95f, -1), make_float3(3.05f, 5.05f, 1)}}));
+            runtime.loadPair("needle", slab, needle);
+            const auto h = handleOf("needle");
+            const auto fromSlab = pairs(runtime.queryPair(h, false, 1, pierce::TraceDirections::AToB));
+            const auto fromNeedle = pairs(runtime.queryPair(h, false, 1, pierce::TraceDirections::BToA));
+            const auto both = pairs(runtime.queryPair(h, false, 1));
+            require(fromSlab.empty() && fromNeedle == Pairs{{0, 0}} && both == fromNeedle,
+                    "The needle through the slab was not found from the needle's side only");
+            runtime.unloadPair(h);
+        }
         std::cout << "PASS: 100 resident queries, full baseline/analytical pair equality, single-direction union, masked = filtered, "
-                     "stable handles and indexes, "
+                     "offsets = translated copies, needle through slab, stable handles and indexes, "
                      "5 reload cycles, stale handles, atomic failure, underestimated and zero results.\n"
                   << "Resident dataset GPU bytes: " << residentBytes << "; free bytes after queries 2/100: "
                   << afterSecond << "/" << afterHundred << "\n";

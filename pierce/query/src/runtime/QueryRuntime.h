@@ -65,6 +65,10 @@ struct QueryOptions {
     // from selected A objects, and hits count only on selected B objects (and the same for B's edges).
     const ObjectMask* maskA = nullptr;
     const ObjectMask* maskB = nullptr;
+    // Translates A by this vector relative to B before the join (float32, applied to the edge rays: A's edges
+    // move by +offset against B's BVH, B's by -offset against A's). Nothing is rebuilt; the grid estimate
+    // ignores the move. A zero offset is no move.
+    float3 offset = make_float3(0.0f, 0.0f, 0.0f);
 };
 
 struct QueryPhaseTimings {
@@ -92,6 +96,7 @@ struct RuntimeResult {
     bool extendedProgram = false;
     // How each direction selected its source edges: all of them, a compacted list, or a bitmask check.
     SourceSelection sourceSelectionAToB = SourceSelection::All, sourceSelectionBToA = SourceSelection::All;
+    float3 offset = make_float3(0.0f, 0.0f, 0.0f);
 };
 struct ResidentPair {
     std::string key, handle, pathA, pathB;
@@ -107,6 +112,7 @@ struct ResidentPair {
     Bytes selectedObjectsA = 0, selectedObjectsB = 0;
     bool extendedProgram = false;
     SourceSelection sourceSelectionAToB = SourceSelection::All, sourceSelectionBToA = SourceSelection::All;
+    float3 offset = make_float3(0.0f, 0.0f, 0.0f);
     size_t allocatedBytes() const { return a == b ? a->allocatedBytes() : checkedAdd(a->allocatedBytes(), b->allocatedBytes()); }
 };
 // All operations run on one owning thread. Declaration order destroys resident
@@ -134,8 +140,9 @@ public:
     // runs and reports its value. Results are identical either way; only the table size and retries change.
     RuntimeResult queryPair(const std::string& handle, bool collectAllHits = false, long long expectedPairs = 0,
                             TraceDirections directions = TraceDirections::Both);
-    // A query without masks runs the plain program, exactly as the overload above. With a mask that leaves out
-    // an object, its directions run the extended program, and selecting the source edges is timed as masksUs.
+    // A query without masks or a move runs the plain program, exactly as the overload above. With a mask that
+    // leaves out an object, or a nonzero offset, both directions run the extended program; selecting the source
+    // edges is timed as masksUs.
     RuntimeResult queryPair(const std::string& handle, const QueryOptions& options);
     const ResidentPair& pair(const std::string& handle) const;
     const auto& pairs() const { return pairs_; }
