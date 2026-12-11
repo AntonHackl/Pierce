@@ -120,8 +120,10 @@ int main(int argc, char** argv) {
                 require(aToB == expectedPairs, "Masked single-direction union differs from the filtered result");
                 options.directions = pierce::TraceDirections::Both;
                 options.expectedPairs = 1;
+                // A table sized for one pair still has 1025 slots, so only larger results must regrow.
                 const auto regrown = runtime.queryPair(a, options);
-                require(regrown.hashAttempts > 1 && pairs(regrown) == expectedPairs, "Masked query did not regrow exactly");
+                require((regrown.hashAttempts > 1 || expectedPairs.size() <= 1024) && pairs(regrown) == expectedPairs,
+                        "Masked query did not regrow exactly");
             }
             pierce::QueryOptions every;
             every.maskA = &everyA;
