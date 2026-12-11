@@ -279,6 +279,20 @@ budget-checked as stage `containment_data`, reported in `datasets[].containment`
 `datasetGpuBytes`. Launches cover at most 16,384 containees (2,048 in the rerun); their slots, output and
 counters are budget-checked as stage `query_containment` and freed after the query.
 
+Cost, measured on the demo bundle at `c1d3c26` (RTX 5070 Laptop, 2026-12-11, median of 5 runs per cell):
+
+- **Per query.** The containment test adds 1.0–5.6 ms to a query (`phaseTimingsUs.containment` of an
+  intersection query, both directions). An intersection query takes 4.3–13.0 ms where the overlap query takes
+  2.6–8.7 ms. A plain overlap query is unaffected: the A8 gate passed on all 15 cells.
+- **Once per dataset.** Building a dataset's containment data took 2.1 ms (openings) to 2.9 s (ventilation,
+  11,406 objects), on the host. The seven datasets hold 4.3 MB of it, next to 3.97 GB of dataset buffers.
+- **Warm-up.** The first containment or intersection query on a dataset pays this as `setupUs`, outside its
+  timer. Warm up with one intersection query per pair before timing.
+
+On the 15 cells, every inside pair agreed with an independent check: numpy winding numbers of the containee's
+vertices against the container, on every pair whose boxes nest. No pair was ambiguous and no containee was
+rerun.
+
 ### Masks
 
 `maskA` and `maskB` restrict a query to selected objects of A and B. A mask is the base64 encoding of a byte
