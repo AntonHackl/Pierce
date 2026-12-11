@@ -40,10 +40,16 @@ Requests contain `version: 3`, a nonempty string `id`, and `command`:
 | Command | Additional request fields | Behavior |
 | --- | --- | --- |
 | `load` | `key`, `mesh1`, `mesh2` | Atomically register a pair, or reuse the same key/paths |
-| `query` | `pairHandle`, optional `expectedPairCount` | Query that pair's A/B collections |
+| `query` | `pairHandle`, optional `expectedPairCount`, `collectAllHits`, `includePairs`, `directions` | Query that pair's A/B collections |
 | `unload` | `pairHandle` | Remove only that pair |
 | `status` | none | Observe registry, counters, memory, and allocation checkpoints |
 | `shutdown` | none | Release all resources and exit after replying |
+
+`directions` is `both` (the default, the overlap predicate), `aToB` or `bToA`. A single direction traces only
+that side's edge rays against the other side's surfaces and skips the other launch; its pairs are those
+that direction finds, a subset of the overlap result. Together the two single-direction results attribute
+every overlap pair to the side(s) whose edges found it. A request without `directions` runs both launches,
+exactly as before the field existed.
 
 Success replies contain `{ "version": 3, "id": "...", "ok": true, "data": ... }`.
 Every success includes a complete status snapshot: `pairs`, lifetime lifecycle
@@ -83,7 +89,7 @@ CUDA allocation errors retain the existing fatal-process behavior.
 ## Verification
 
 `pierce_runtime_verify a.pre b.pre baseline.csv zero.pre` checks the fixed small
-cube workload, 100 full-pair comparisons, reloads, failure paths, underestimated queries that require hash growth, and zero results.
+cube workload, 100 full-pair comparisons, single-direction runs whose union equals the full result, reloads, failure paths, underestimated queries that require hash growth, and zero results.
 
 `pierce_multi_verify small-a small-b large-a large-b small.csv large.csv` checks
 100 alternating full-pair comparisons, independent pair lifetimes, exactly four

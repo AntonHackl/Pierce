@@ -40,6 +40,11 @@ struct ResidentDataset {
     Bytes bvhBuildScratchBytes() const { return index.buildScratchBytes(); }
     size_t allocatedBytes() const;
 };
+// Which edge rays a query traces: both directions (the overlap predicate), or only A's edges against B's
+// surfaces or only B's against A's. The single-direction queries exist to attribute pairs to the side whose
+// edges found them; their results are not the overlap predicate on their own.
+enum class TraceDirections { Both, AToB, BToA };
+
 struct QueryPhaseTimings {
     long long estimationUs = 0, traceUs = 0, compactionUs = 0, downloadUs = 0;
     // The two launches within traceUs: edges of A against B's triangles, then edges of B against A's.
@@ -89,7 +94,8 @@ public:
     void unloadPair(const std::string& handle);
     // expectedPairs > 0 sizes the hash table for that many pairs instead of the estimate; the estimator still
     // runs and reports its value. Results are identical either way; only the table size and retries change.
-    RuntimeResult queryPair(const std::string& handle, bool collectAllHits = false, long long expectedPairs = 0);
+    RuntimeResult queryPair(const std::string& handle, bool collectAllHits = false, long long expectedPairs = 0,
+                            TraceDirections directions = TraceDirections::Both);
     const ResidentPair& pair(const std::string& handle) const;
     const auto& pairs() const { return pairs_; }
     size_t datasetBytes() const;
