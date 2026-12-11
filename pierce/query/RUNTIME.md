@@ -21,19 +21,23 @@ idempotent; changing paths under a resident key is rejected. Query and unload us
 Each pair retains its load measurement, completed-query count, last successful
 query metrics, and explicitly owned resident bytes. `RuntimeResult` returns the
 full unique object-pair vector plus timings and estimate, raw-hit count, and temporary buffer sizes.
-Worker responses transmit only metrics. Every query constructs fresh parameters
-and temporary buffers; the resident meshes, edges, BVHs, and pipeline are reused.
+Worker responses transmit the metrics, and the pairs only on request (`includePairs`). Every query constructs
+fresh parameters and temporary buffers; the resident meshes, edges, BVHs, and pipeline are reused.
 Failed query budgeting leaves previous successful metrics intact.
 
 Calls must be serialized on one owning thread. Pairs remain at stable addresses
 and are destroyed before their pipeline/context. No implicit warmup or eviction
 occurs. Pipeline initialization happens on the worker's first Load.
 
-## Worker protocol, version 3
+## Worker protocol, versions 3 and 4
 
 Run `pierce_worker [--ptx path/to/mesh_overlap_edges.ptx]`. Send one UTF-8 JSON
 object per line on stdin; read one response per request from stdout. Existing
 native diagnostics are redirected to stderr, which clients must continuously drain.
+
+The worker accepts version 3 and version 4 on the same process, request by request, and replies in the
+version of the request. A version-3 request runs and answers exactly as before version 4 existed. Version 4
+adds query options (below); a request without them runs the same native code path as a version-3 query.
 
 Requests contain `version: 3`, a nonempty string `id`, and `command`:
 
@@ -51,7 +55,7 @@ that direction finds, a subset of the overlap result. Together the two single-di
 every overlap pair to the side(s) whose edges found it. A request without `directions` runs both launches,
 exactly as before the field existed.
 
-Success replies contain `{ "version": 3, "id": "...", "ok": true, "data": ... }`.
+Success replies contain `{ "version": 3, "id": "...", "ok": true, "data": ... }` (with the request's version).
 Every success includes a complete status snapshot: `pairs`, lifetime lifecycle
 counters, `runtimeInitializationUs`, explicitly owned dataset/runtime bytes,
 `memory`, and `checkpoints`. Before initialization `memory` is null. After shutdown
@@ -64,12 +68,60 @@ and `phaseTimingsUs`. The phase timings report `estimation`, `trace`
 `download` (including host result preparation and aggregation of hit counters).
 `benchmarkPhaseSumUs` adds these four timings.
 
+With `includePairs`, `data.resultPairs` lists the unique pairs as `[idA, idB]`, A from `mesh1` and B from
+`mesh2`, in no particular order.
+
 Recoverable errors have `ok: false`, `code`, an `error` message, and the surviving
 status in `data`. Memory errors use `code: "memory_budget_exceeded"` with `details`
 containing `stage`, `requiredBytes`, `availableBytes` (after reserve), and
 `reservedBytes`. Other request/load errors use `native_error`. Unparseable requests
 may have an empty ID. Fatal CUDA/OptiX failures terminate the process; clients must
 invalidate every handle. EOF also releases resources and exits.
+
+## Protocol version 4
+
+Requests carry `version: 4`. The commands are those of version 3. Every field of a version-4 request must be
+one the command accepts; an unknown field is rejected (`native_error`) instead of being ignored, so a
+misspelt option cannot silently run the unrestricted query. A version-3 request that carries a
+version-4-only field (`predicate`, `containment`, `offset`, `maskA`, `maskB`, `includeFlags`,
+`collectPairHits`, `offsets`) is rejected the same way.
+
+`query` accepts, in addition to the version-3 fields:
+
+| Field | Values | Meaning |
+| --- | --- | --- |
+| `predicate` | `overlap` (default), `containment`, `intersection` | The join predicate |
+| `containment` | `bInA`, `aInB` | Which side must lie inside the other (containment only) |
+| `offset` | `[dx, dy, dz]` | Moves B relative to A before the join, without rebuilding anything |
+| `maskA`, `maskB` | base64 bitset | Restricts the join to the selected objects of A or B |
+| `includeFlags` | boolean | With `includePairs`, adds `resultFlags` |
+| `collectPairHits` | `{objectA, objectB, limit}` | Returns the edge rays and hits of one pair |
+
+A field the protocol names but this build cannot run yet fails with `code: "not_available"` (the request is
+validated first). `status.capabilities` lists what this build runs:
+`{"predicates": ["overlap"], "directions": true, "masks": false, "offset": false, "sweep": false,
+"pairHits": false, "flags": true}`. `predicates` containing `containment` is the containment capability.
+`status.protocolVersions` is `[3, 4]`. Both appear in version-4 replies only.
+
+`resultFlags` holds one integer per pair, in `resultPairs` order: bit 1 = found from A's edges, 2 = from B's
+edges, 4 = A inside B, 8 = B inside A. A query never sets bits 1 and 2: they come from the two
+single-direction queries (`directions`), which the client runs separately so the overlap query keeps its
+code path. Bits 4 and 8 belong to the containment and intersection predicates; overlap sets no bits.
+
+In version-4 replies, a pair's non-null `lastResult` also has:
+
+| Field | Meaning |
+| --- | --- |
+| `predicate` | The predicate the query ran |
+| `directions` | `both`, `aToB` or `bToA` |
+| `activeEdges` | `[a, b]`: edge rays launched from A (against B) and from B (against A); 0 for a direction not traced |
+| `rawHitsByDirection` | `[a, b]` raw hits per direction, when a single direction was traced; `null` for `both` |
+
+Both directions share one set of raw-hit counters, so a `both` query reports only their sum (`rawHitCount`);
+splitting them would add work to the plain query. The per-direction counts come from the single-direction
+queries.
+
+The version-4 command `sweep` (one request, many offsets) is named but not available in this build.
 
 ## Memory checks
 

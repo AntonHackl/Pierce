@@ -5,6 +5,7 @@
 #include <chrono>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -71,7 +72,10 @@ static std::string datasetJson(const pierce::ResidentDataset& d) {
         << ",\"allocatedBytes\":" << d.allocatedBytes() << "}";
     return out.str();
 }
-static std::string pairJson(const pierce::ResidentPair& p) {
+static const char* directionName(pierce::TraceDirections d) {
+    return d == pierce::TraceDirections::AToB ? "aToB" : d == pierce::TraceDirections::BToA ? "bToA" : "both";
+}
+static std::string pairJson(const pierce::ResidentPair& p, int version) {
     std::ostringstream out;
     out << "{\"key\":" << quote(p.key) << ",\"pairHandle\":" << quote(p.handle)
         << ",\"datasetLoadUs\":" << p.loadUs << ",\"datasetGpuBytes\":" << p.allocatedBytes()
@@ -91,19 +95,36 @@ static std::string pairJson(const pierce::ResidentPair& p) {
              << ",\"traceAToB\":" << p.phaseTimings.traceAToBUs
              << ",\"traceBToA\":" << p.phaseTimings.traceBToAUs
              << ",\"compaction\":" << p.phaseTimings.compactionUs
-             << ",\"download\":" << p.phaseTimings.downloadUs << "}}";
+             << ",\"download\":" << p.phaseTimings.downloadUs << '}';
+    if (p.completedQueries && version >= 4) {
+        // Per-direction raw hits are only known when one direction was traced: both directions share
+        // one set of counters, and splitting them would add work to the plain query.
+        out << ",\"predicate\":\"overlap\",\"directions\":\"" << directionName(p.directions)
+            << "\",\"activeEdges\":[" << p.activeEdgesAToB << ',' << p.activeEdgesBToA << "],\"rawHitsByDirection\":";
+        if (p.directions == pierce::TraceDirections::AToB) out << '[' << p.rawHitCount << ",0]";
+        else if (p.directions == pierce::TraceDirections::BToA) out << "[0," << p.rawHitCount << ']';
+        else out << "null";
+    }
+    if (p.completedQueries) out << '}';
     out << "}";
     return out.str();
 }
-static std::string statusJson(pierce::QueryRuntime* runtime, long long initializationUs,
-                              const pierce::RuntimeResult* query = nullptr) {
+// What this build runs under protocol 4. A request for anything else fails with code not_available.
+static const char* capabilitiesJson() {
+    return "{\"predicates\":[\"overlap\"],\"directions\":true,\"masks\":false,\"offset\":false,"
+           "\"sweep\":false,\"pairHits\":false,\"flags\":true}";
+}
+static std::string statusJson(pierce::QueryRuntime* runtime, long long initializationUs, int version,
+                              const pierce::RuntimeResult* query = nullptr, bool includeFlags = false) {
     std::ostringstream out;
-    out << "{\"runtimeInitializationUs\":" << initializationUs << ",\"pairs\":[";
+    out << "{\"runtimeInitializationUs\":" << initializationUs;
+    if (version >= 4) out << ",\"protocolVersions\":[3,4],\"capabilities\":" << capabilitiesJson();
+    out << ",\"pairs\":[";
     bool first = true;
     if (runtime) for (const auto& entry : runtime->pairs()) {
         if (!first) out << ',';
         first = false;
-        out << pairJson(*entry.second);
+        out << pairJson(*entry.second, version);
     }
     out << "],\"datasetReads\":" << (runtime ? runtime->reads() : 0)
         << ",\"datasetUploads\":" << (runtime ? runtime->uploads() : 0)
@@ -143,9 +164,73 @@ static std::string statusJson(pierce::QueryRuntime* runtime, long long initializ
             out << '[' << pair.object_id_mesh1 << ',' << pair.object_id_mesh2 << ']';
         }
         out << ']';
+        // One flag byte per pair, in resultPairs order. Overlap sets no bits: which side's edges found a
+        // pair comes from single-direction queries, and the containment bits from the other predicates.
+        if (includeFlags) {
+            out << ",\"resultFlags\":[";
+            for (size_t i = 0; i < query->pairs.size(); ++i) out << (i ? ",0" : "0");
+            out << ']';
+        }
     }
     out << '}';
     return out.str();
+}
+// A request for something the protocol names but this build does not run (code not_available).
+struct NotAvailable : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+// Fields each command accepts under protocol 4; anything else is rejected rather than ignored, so a misspelt
+// option (a mask, say) cannot silently run the unrestricted query.
+static const std::set<std::string>& allowedFields(const std::string& command) {
+    static const std::set<std::string> base{"version", "id", "command"};
+    static const std::map<std::string, std::set<std::string>> fields{
+        {"load", {"key", "mesh1", "mesh2"}},
+        {"init", {}}, {"status", {}}, {"shutdown", {}},
+        {"unload", {"pairHandle"}},
+        {"query", {"pairHandle", "expectedPairCount", "collectAllHits", "includePairs", "directions", "predicate",
+                   "containment", "offset", "maskA", "maskB", "includeFlags", "collectPairHits"}},
+        {"sweep", {"pairHandle", "expectedPairCount", "collectAllHits", "directions", "predicate", "containment",
+                   "maskA", "maskB", "offsets"}}};
+    static std::map<std::string, std::set<std::string>> merged;
+    auto found = fields.find(command);
+    if (found == fields.end()) throw std::runtime_error("Unknown command");
+    auto& out = merged[command];
+    if (out.empty()) { out = base; out.insert(found->second.begin(), found->second.end()); }
+    return out;
+}
+// Options that exist only in protocol 4. A version-3 request carrying one is rejected instead of being run
+// without it.
+static const std::set<std::string> version4Only{"predicate", "containment", "offset", "maskA", "maskB",
+                                                "includeFlags", "collectPairHits", "offsets"};
+static void checkFields(const boost::property_tree::ptree& request, int version, const std::string& command) {
+    for (const auto& field : request) {
+        if (version == 3 && version4Only.count(field.first))
+            throw std::runtime_error("Field " + field.first + " requires protocol version 4");
+        if (version >= 4 && !allowedFields(command).count(field.first))
+            throw std::runtime_error("Unknown field " + field.first + " for command " + command);
+    }
+}
+static pierce::TraceDirections parseDirections(const boost::property_tree::ptree& request) {
+    const auto directions = request.get<std::string>("directions", "both");
+    if (directions != "both" && directions != "aToB" && directions != "bToA")
+        throw std::runtime_error("directions must be both, aToB or bToA");
+    return directions == "aToB" ? pierce::TraceDirections::AToB :
+           directions == "bToA" ? pierce::TraceDirections::BToA : pierce::TraceDirections::Both;
+}
+// Protocol-4 query options this build does not run yet are named, validated, and refused as not_available.
+static void checkVersion4Options(const boost::property_tree::ptree& request) {
+    const auto predicate = request.get<std::string>("predicate", "overlap");
+    if (predicate != "overlap" && predicate != "containment" && predicate != "intersection")
+        throw std::runtime_error("predicate must be overlap, containment or intersection");
+    if (auto containment = request.get_optional<std::string>("containment")) {
+        if (*containment != "bInA" && *containment != "aInB")
+            throw std::runtime_error("containment must be bInA or aInB");
+        if (predicate != "containment") throw std::runtime_error("containment applies to the containment predicate");
+    }
+    if (predicate != "overlap") throw NotAvailable("The " + predicate + " predicate is not available in this build");
+    if (request.count("offset")) throw NotAvailable("offset is not available in this build");
+    if (request.count("maskA") || request.count("maskB")) throw NotAvailable("Masks are not available in this build");
+    if (request.count("collectPairHits")) throw NotAvailable("collectPairHits is not available in this build");
 }
 int main(int argc, char** argv) {
     std::string ptx = detectPTXPath("mesh_overlap_edges.ptx");
@@ -176,15 +261,21 @@ int main(int argc, char** argv) {
     while (std::getline(std::cin, line)) {
         std::string id;
         bool shutdown = false;
+        // Replies carry the request's protocol version; requests that cannot be read are answered as version 3.
+        int version = 3;
         try {
             boost::property_tree::ptree request;
             std::istringstream input(line);
             boost::property_tree::read_json(input, request);
             id = request.get<std::string>("id");
-            if (id.empty() || request.get<int>("version") != 3)
-                throw std::runtime_error("Expected nonempty id and protocol version 3");
+            const int requested = request.get<int>("version");
+            if (id.empty() || (requested != 3 && requested != 4))
+                throw std::runtime_error("Expected nonempty id and protocol version 3 or 4");
+            version = requested;
             const auto command = request.get<std::string>("command");
+            checkFields(request, version, command);
             std::optional<pierce::RuntimeResult> query;
+            bool includeFlags = false;
             if (command == "load") {
                 auto key = request.get<std::string>("key");
                 auto a = request.get<std::string>("mesh1"), b = request.get<std::string>("mesh2");
@@ -195,16 +286,18 @@ int main(int argc, char** argv) {
                 initialize();
             } else if (command == "query") {
                 if (!runtime) throw std::runtime_error("Load a pair before querying");
-                const auto directions = request.get<std::string>("directions", "both");
-                if (directions != "both" && directions != "aToB" && directions != "bToA")
-                    throw std::runtime_error("directions must be both, aToB or bToA");
+                const auto directions = parseDirections(request);
+                if (version >= 4) {
+                    checkVersion4Options(request);
+                    includeFlags = request.get<bool>("includeFlags", false);
+                }
                 auto result = runtime->queryPair(request.get<std::string>("pairHandle"),
                                                  request.get<bool>("collectAllHits", false),
-                                                 request.get<long long>("expectedPairCount", 0),
-                                                 directions == "aToB" ? pierce::TraceDirections::AToB :
-                                                 directions == "bToA" ? pierce::TraceDirections::BToA :
-                                                                        pierce::TraceDirections::Both);
+                                                 request.get<long long>("expectedPairCount", 0), directions);
                 if (request.get<bool>("includePairs", false)) query = std::move(result);
+            } else if (command == "sweep") {
+                if (version < 4) throw std::runtime_error("Unknown command");
+                throw NotAvailable("sweep is not available in this build");
             } else if (command == "unload") {
                 if (!runtime) throw std::runtime_error("Pair is unloaded");
                 runtime->unloadPair(request.get<std::string>("pairHandle"));
@@ -212,19 +305,26 @@ int main(int argc, char** argv) {
                 runtime.reset();
                 shutdown = true;
             } else if (command != "status") throw std::runtime_error("Unknown command");
-            protocol << "{\"version\":3,\"id\":" << quote(id) << ",\"ok\":true,\"data\":"
-                     << statusJson(runtime.get(), initializationUs, query ? &*query : nullptr) << "}\n" << std::flush;
+            protocol << "{\"version\":" << version << ",\"id\":" << quote(id) << ",\"ok\":true,\"data\":"
+                     << statusJson(runtime.get(), initializationUs, version, query ? &*query : nullptr, includeFlags)
+                     << "}\n" << std::flush;
         } catch (const pierce::MemoryBudgetExceeded& error) {
             const auto& point = error.checkpoint;
-            protocol << "{\"version\":3,\"id\":" << quote(id)
+            protocol << "{\"version\":" << version << ",\"id\":" << quote(id)
                 << ",\"ok\":false,\"error\":" << quote(error.what())
                 << ",\"code\":\"memory_budget_exceeded\",\"details\":{\"stage\":" << quote(point.stage)
                 << ",\"requiredBytes\":" << point.required << ",\"availableBytes\":" << point.memory.available()
                 << ",\"reservedBytes\":" << point.memory.reserve() << "},\"data\":"
-                << statusJson(runtime.get(), initializationUs) << "}\n" << std::flush;
+                << statusJson(runtime.get(), initializationUs, version) << "}\n" << std::flush;
+        } catch (const NotAvailable& error) {
+            protocol << "{\"version\":" << version << ",\"id\":" << quote(id)
+                     << ",\"ok\":false,\"code\":\"not_available\",\"error\":" << quote(error.what())
+                     << ",\"data\":" << statusJson(runtime.get(), initializationUs, version) << "}\n" << std::flush;
         } catch (const std::exception& error) {
-            protocol << "{\"version\":3,\"id\":" << quote(id) << ",\"ok\":false,\"code\":\"native_error\",\"error\":"
-                     << quote(error.what()) << ",\"data\":" << statusJson(runtime.get(), initializationUs) << "}\n" << std::flush;
+            protocol << "{\"version\":" << version << ",\"id\":" << quote(id)
+                     << ",\"ok\":false,\"code\":\"native_error\",\"error\":"
+                     << quote(error.what()) << ",\"data\":" << statusJson(runtime.get(), initializationUs, version)
+                     << "}\n" << std::flush;
         }
         if (shutdown) break;
     }
