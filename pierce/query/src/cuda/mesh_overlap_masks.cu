@@ -1,6 +1,8 @@
 #include "mesh_overlap_masks.h"
 #include "../optix/OptixHelpers.h"
 #include <cub/device/device_select.cuh>
+#include <thrust/execution_policy.h>
+#include <thrust/gather.h>
 #include <thrust/iterator/counting_iterator.h>
 
 namespace {
@@ -33,4 +35,12 @@ int select_masked_edges(const int* d_objectIds, int numEdges, const unsigned int
     int count = 0;
     CUDA_CHECK(cudaMemcpy(&count, d_count, sizeof(int), cudaMemcpyDeviceToHost));
     return count;
+}
+
+void gather_edges(const int* d_list, int count, const float3* d_edgeStarts, const float3* d_edgeEnds,
+                  float3* d_starts, float3* d_ends) {
+    thrust::gather(thrust::device, d_list, d_list + count, d_edgeStarts, d_starts);
+    thrust::gather(thrust::device, d_list, d_list + count, d_edgeEnds, d_ends);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
 }

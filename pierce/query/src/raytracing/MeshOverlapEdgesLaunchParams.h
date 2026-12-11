@@ -4,6 +4,15 @@
 
 constexpr unsigned int overlapRawHitShards = 16384;
 
+// One hit recorded by a pair-hits query (extended program): a source edge crossing a target triangle.
+struct PairHit {
+    int edge;            // The source edge's index in its dataset
+    int triangle;        // The target triangle's index in its dataset
+    float t;             // Distance along the edge from its (moved) start to the crossing
+    int direction;       // 0: an edge of A against a triangle of B, 1: an edge of B against a triangle of A
+    float3 vertices[3];  // The triangle's vertices, in the target dataset's own frame
+};
+
 // Extended launch parameters for edge-based processing
 struct MeshOverlapEdgesLaunchParams {
     // Mesh1 edge data
@@ -44,4 +53,7 @@ struct MeshOverlapEdgesLaunchParams {
     const unsigned int* target_mask;  // One bit per target object (bit i of word i/32); null accepts all targets
     const unsigned int* source_mask;  // One bit per source object; an unselected edge returns before tracing
     float3 origin_offset;             // Added to both endpoints of every source edge (a move, without rebuilding)
+    PairHit* pair_hits;               // Pair-hits queries: accepted hits, up to pair_hit_capacity; null otherwise
+    unsigned int* pair_hit_count;     // Counts every accepted hit, also those past the capacity
+    unsigned int pair_hit_capacity;
 };

@@ -57,6 +57,21 @@ enum class TraceDirections { Both, AToB, BToA };
 enum class SourceSelection { All, List, Mask };
 // Selects objects of one dataset: bit o of word o/32 selects object o. It has (objectCount + 31) / 32 words.
 using ObjectMask = std::vector<std::uint32_t>;
+// A pair-hits query: the join restricted to one object of A and one of B, recording every hit between them.
+struct PairHitsRequest {
+    int objectA = 0, objectB = 0;
+    unsigned int limit = 10000;  // Hits kept; every hit is counted
+};
+struct PairHitsResult {
+    int objectA = 0, objectB = 0;
+    unsigned int limit = 0;
+    Bytes hitCount = 0;            // Every accepted hit; hits holds the first min(hitCount, limit), in no order
+    std::vector<PairHit> hits;     // Triangle vertices in the frame where A is moved by the offset
+    // The traced edges of each object (dataset edge indices, ascending) and their endpoints, A's moved by the
+    // offset; empty for a direction not traced.
+    std::vector<int> edgesA, edgesB;
+    std::vector<float3> startsA, endsA, startsB, endsB;
+};
 struct QueryOptions {
     bool collectAllHits = false;
     // > 0 sizes the hash table for that many pairs instead of the estimate (see queryPair).
@@ -70,6 +85,9 @@ struct QueryOptions {
     // move by +offset against B's BVH, B's by -offset against A's). Nothing is rebuilt; the grid estimate
     // ignores the move. A zero offset is no move.
     float3 offset = make_float3(0.0f, 0.0f, 0.0f);
+    // Record the hits between two objects. Selects just those objects (do not pass masks with it), runs the
+    // extended program with collectAllHits, and returns the hits and both objects' edges in the result.
+    const PairHitsRequest* pairHits = nullptr;
 };
 
 struct QueryPhaseTimings {
@@ -98,6 +116,8 @@ struct RuntimeResult {
     // How each direction selected its source edges: all of them, a compacted list, or a bitmask check.
     SourceSelection sourceSelectionAToB = SourceSelection::All, sourceSelectionBToA = SourceSelection::All;
     float3 offset = make_float3(0.0f, 0.0f, 0.0f);
+    // Pair-hits queries only; gathered after queryExecutionUs stopped.
+    std::optional<PairHitsResult> pairHits;
 };
 // One offset of a sweep: the pair count the join finds with A moved by `offset`, and what it cost.
 struct SweepPoint {

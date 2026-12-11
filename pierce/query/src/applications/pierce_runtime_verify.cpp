@@ -1,6 +1,7 @@
 #include "../runtime/QueryRuntime.h"
 #include "BinaryIO.h"
 #include "../ptx_utils.h"
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <algorithm>
@@ -56,6 +57,51 @@ static GeometryData translated(GeometryData g, float dx) {
     g.grid.hasGrid = false;
     return g;
 }
+// Checks a pair-hits result against the datasets on file: the rays are exactly the objects' edges (A's moved by
+// moveA), and every hit's edge is one of those rays, its triangle belongs to the target object with the vertices on
+// file (A's moved), and its crossing lies on the edge and on the triangle.
+static void checkPairHits(const pierce::PairHitsResult& r, const GeometryData& a, const GeometryData& b, float moveA) {
+    auto shifted = [](float3 v, float dx) { return make_float3(v.x + dx, v.y, v.z); };
+    auto same = [](float3 u, float3 v) { return u.x == v.x && u.y == v.y && u.z == v.z; };
+    auto checkRays = [&](const GeometryData& g, int object, float dx, const std::vector<int>& edges,
+                         const std::vector<float3>& starts, const std::vector<float3>& ends) {
+        size_t owned = 0;
+        for (const int source : g.edges.sourceObjectIds) owned += source == object;
+        require(edges.size() == owned && std::is_sorted(edges.begin(), edges.end()), "Pair hits: not the object's edges");
+        for (size_t i = 0; i < edges.size(); ++i)
+            require(g.edges.sourceObjectIds[edges[i]] == object && same(starts[i], shifted(g.edges.edgeStarts[edges[i]], dx)) &&
+                    same(ends[i], shifted(g.edges.edgeEnds[edges[i]], dx)), "Pair hits: a ray differs from its edge");
+    };
+    checkRays(a, r.objectA, moveA, r.edgesA, r.startsA, r.endsA);
+    checkRays(b, r.objectB, 0.0f, r.edgesB, r.startsB, r.endsB);
+    for (const auto& hit : r.hits) {
+        const bool fromA = hit.direction == 0;
+        const auto& source = fromA ? a : b;
+        const auto& target = fromA ? b : a;
+        const auto& edges = fromA ? r.edgesA : r.edgesB;
+        const auto found = std::lower_bound(edges.begin(), edges.end(), hit.edge);
+        require(found != edges.end() && *found == hit.edge, "Pair hits: a hit's edge is not a ray");
+        require(target.triangleToObject[hit.triangle] == (fromA ? r.objectB : r.objectA), "Pair hits: a triangle of another object");
+        const uint3 corners = target.indices[hit.triangle];
+        const float dx = fromA ? 0.0f : moveA;
+        require(same(hit.vertices[0], shifted(target.vertices[corners.x], dx)) &&
+                same(hit.vertices[1], shifted(target.vertices[corners.y], dx)) &&
+                same(hit.vertices[2], shifted(target.vertices[corners.z], dx)), "Pair hits: triangle vertices differ");
+        const float3 start = shifted(source.edges.edgeStarts[hit.edge], fromA ? moveA : 0.0f);
+        const float3 end = shifted(source.edges.edgeEnds[hit.edge], fromA ? moveA : 0.0f);
+        const double ex = end.x - start.x, ey = end.y - start.y, ez = end.z - start.z;
+        const double length = std::sqrt(ex * ex + ey * ey + ez * ez);
+        require(hit.t > 0 && hit.t <= length * (1 + 1e-6), "Pair hits: t is off the edge");
+        const double px = start.x + ex / length * hit.t, py = start.y + ey / length * hit.t, pz = start.z + ez / length * hit.t;
+        const auto& v0 = hit.vertices[0], & v1 = hit.vertices[1], & v2 = hit.vertices[2];
+        const double ux = v1.x - v0.x, uy = v1.y - v0.y, uz = v1.z - v0.z, wx = v2.x - v0.x, wy = v2.y - v0.y, wz = v2.z - v0.z;
+        const double nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+        const double norm = std::sqrt(nx * nx + ny * ny + nz * nz);
+        const double scale = 1 + std::abs(px) + std::abs(py) + std::abs(pz);
+        require(norm > 0 && std::abs((px - v0.x) * nx + (py - v0.y) * ny + (pz - v0.z) * nz) / norm <= 1e-5 * scale,
+                "Pair hits: the crossing is off its triangle's plane");
+    }
+}
 static size_t freeBytes() {
     CUDA_CHECK(cudaDeviceSynchronize());
     size_t free = 0, total = 0;
@@ -108,6 +154,34 @@ int main(int argc, char** argv) {
             both.insert(bToA.begin(), bToA.end());
             require(!aToB.empty() && !bToA.empty() && both == baseline, "Single-direction results differ from the full result");
             require(pairs(runtime.queryPair(a)) == baseline, "Full query changed after single-direction runs");
+        }
+        {
+            // Pair hits record the crossings between one object of A and one of B. Their count is the pair's raw
+            // hits; a pair the join does not find has none.
+            const auto geometryA = RaySpace::IO::readBinaryFile(argv[1]);
+            const auto geometryB = RaySpace::IO::readBinaryFile(argv[2]);
+            const auto [objectA, objectB] = *expected.begin();
+            pierce::PairHitsRequest request{objectA, objectB, 10000};
+            pierce::QueryOptions options;
+            options.pairHits = &request;
+            options.expectedPairs = 1;
+            const auto found = runtime.queryPair(a, options);
+            require(pairs(found) == Pairs{{objectA, objectB}} && found.pairHits && found.extendedProgram &&
+                    found.selectedObjectsA == 1 && found.selectedObjectsB == 1, "Pair hits: the pair");
+            const auto& hits = *found.pairHits;
+            require(hits.hitCount > 0 && hits.hitCount == found.rawHitCount && hits.hits.size() == hits.hitCount,
+                    "Pair hits: the hit count differs from the raw hits");
+            checkPairHits(hits, geometryA, geometryB, 0.0f);
+            request.limit = 1;
+            const auto limited = runtime.queryPair(a, options);
+            require(limited.pairHits->hitCount == hits.hitCount && limited.pairHits->hits.size() == 1, "Pair hits: the limit");
+            int other = 0;
+            while (expected.count({objectA, other})) ++other;
+            request = {objectA, other, 10000};
+            const auto none = runtime.queryPair(a, options);
+            require(pairs(none).empty() && none.pairHits->hitCount == 0 && none.pairHits->hits.empty(),
+                    "Pair hits for a pair the join does not find");
+            require(pairs(runtime.queryPair(a)) == baseline, "Full query changed after pair hits");
         }
         {
             // Masks: a restricted query equals the full result filtered to the selected objects, for source
@@ -332,6 +406,21 @@ int main(int argc, char** argv) {
                     require(sweep.points[i].resultCount == (offsets[i].x > 0.5f && offsets[i].x < 2.5f ? 1u : 0u),
                             "A box sweep point differs from its translated copy");
             }
+            {
+                // Pair hits with A moved by 1 along x: B's edges along x cross A's moved face x = 2 half-way.
+                pierce::PairHitsRequest request{0, 0, 10000};
+                pierce::QueryOptions options;
+                options.pairHits = &request;
+                options.offset = make_float3(1.0f, 0.0f, 0.0f);
+                const auto moved = runtime.queryPair(handleOf("boxes"), options);
+                const auto& hits = *moved.pairHits;
+                checkPairHits(hits, RaySpace::IO::readBinaryFile(pathA), RaySpace::IO::readBinaryFile(pathB), 1.0f);
+                size_t throughFace = 0;
+                for (const auto& hit : hits.hits)
+                    throughFace += hit.direction == 1 && std::abs(hit.t - 0.5f) < 1e-5f && hit.vertices[0].x == 2.0f &&
+                                   hit.vertices[1].x == 2.0f && hit.vertices[2].x == 2.0f;
+                require(pairs(moved) == Pairs{{0, 0}} && throughFace >= 4, "Pair hits on the moved boxes");
+            }
             runtime.unloadPair(handleOf("boxes"));
         }
         {
@@ -349,7 +438,7 @@ int main(int argc, char** argv) {
             runtime.unloadPair(h);
         }
         std::cout << "PASS: 100 resident queries, full baseline/analytical pair equality, single-direction union, masked = filtered, "
-                     "offsets = translated copies, sweeps = single queries, needle through slab, stable handles and indexes, "
+                     "offsets = translated copies, sweeps = single queries, pair hits on file, needle through slab, stable handles and indexes, "
                      "5 reload cycles, stale handles, atomic failure, underestimated and zero results.\n"
                   << "Resident dataset GPU bytes: " << residentBytes << "; free bytes after queries 2/100: "
                   << afterSecond << "/" << afterHundred << "\n";
