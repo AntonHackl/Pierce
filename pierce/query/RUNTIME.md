@@ -161,8 +161,8 @@ The result of a masked query equals the unmasked result filtered to pairs whose 
   At load the worker counts each object's edges (the object -> edges index, kept on the host, not GPU memory);
   `activeEdges` sums those counts over the selection. A selection with fewer than half of its side's edges is
   compacted on the device into a list of edge indices in their stored, spatial order, and the launch covers
-  only those (`sourceSelection: "list"`); this costs one pass over that side's edges (about 1–2.5 ms on the
-  10–23 million edges of a services discipline, RTX 5070 Laptop) plus a temporary list. A denser selection
+  only those (`sourceSelection: "list"`); this costs one pass over that side's edges (about 1â€“2.5 ms on the
+  10â€“23 million edges of a services discipline, RTX 5070 Laptop) plus a temporary list. A denser selection
   launches every edge and returns before tracing on unselected ones (`"mask"`), which costs no list.
 - **Target masks only filter hits.** A hit on an unselected target object is ignored without being inserted
   or counted in `rawHitCount`, but traversal has already visited those triangles: a target mask does not prune
