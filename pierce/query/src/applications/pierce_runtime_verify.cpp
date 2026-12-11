@@ -248,6 +248,52 @@ int main(int argc, char** argv) {
             runtime.loadPair("translated", movedA, argv[4]);
             require(pairs(runtime.queryPair(handleOf("translated"), false, expected.size())) == expected,
                     "The translated copy of A differs from the cube pairs");
+            {
+                // A sweep counts what the single queries find at each offset. One table serves all offsets: sized
+                // for 1 pair, it regrows at the first offset that overflows it and is kept for the offsets after.
+                const std::vector<float3> offsets{make_float3(0, 0, 0), make_float3(10000.0f, 0, 0),
+                                                  make_float3(5000.0f, 0, 0), make_float3(10000.0f, 0, 0)};
+                pierce::QueryOptions options;
+                options.expectedPairs = 1;
+                const auto sweep = runtime.sweepPair(handleOf("shifted"), options, offsets);
+                require(sweep.points.size() == offsets.size() && !sweep.estimateCached, "Sweep shape");
+                for (size_t i = 0; i < offsets.size(); ++i) {
+                    auto single = options;
+                    single.offset = offsets[i];
+                    const auto one = runtime.queryPair(handleOf("shifted"), single);
+                    require(sweep.points[i].resultCount == one.pairs.size() &&
+                            sweep.points[i].extendedProgram == one.extendedProgram, "A sweep point differs from its query");
+                }
+                require(sweep.points[0].resultCount == 0 && !sweep.points[0].extendedProgram &&
+                        sweep.points[1].resultCount == expected.size() && sweep.points[3].resultCount == expected.size(),
+                        "Sweep counts differ from the cube pairs");
+                // A 1-pair table has 1025 slots, so only a larger result regrows it. The offsets after the regrow
+                // keep the grown table, sized (by the 2n + 1 convention) for half its slots.
+                const auto grownSlots = sweep.points[1].hashTableBytes / sizeof(unsigned long long);
+                if (expected.size() > 1024)
+                    require(sweep.points[1].hashAttempts > 1 && sweep.points[2].hashAttempts == 1 &&
+                            sweep.points[3].hashAttempts == 1 && sweep.points[3].hashTableBytes == sweep.points[1].hashTableBytes &&
+                            sweep.points[2].sizedPairCount == (grownSlots - 1) / 2 && sweep.points[1].sizedPairCount == 1,
+                            "The sweep did not keep its regrown table");
+                // Masks: the sweep counts the moved pairs of the selected objects; the estimate is now cached.
+                const auto& resident = runtime.pair(handleOf("shifted"));
+                auto mask = [](const pierce::ResidentDataset& d, auto keep) {
+                    pierce::ObjectMask m((d.objectCount + 31) / 32, 0);
+                    for (int o = 0; o < d.objectCount; ++o) if (keep(o)) m[o >> 5] |= 1u << (o & 31);
+                    return m;
+                };
+                const auto maskA = mask(*resident.a, [](int o) { return o % 3 == 0; });
+                const auto maskB = mask(*resident.b, [](int o) { return o % 2 == 0; });
+                size_t selected = 0;
+                for (const auto& pr : expected) selected += pr.first % 3 == 0 && pr.second % 2 == 0;
+                options.maskA = &maskA;
+                options.maskB = &maskB;
+                const auto masked = runtime.sweepPair(handleOf("shifted"), options, offsets);
+                require(masked.estimateCached && masked.estimationUs == 0 && masked.points[1].resultCount == selected &&
+                        masked.points[2].resultCount == 0 && masked.points[0].extendedProgram, "Masked sweep");
+                options.offset = offsets[1];
+                require(runtime.queryPair(handleOf("shifted"), options).pairs.size() == selected, "Masked moved query");
+            }
             runtime.unloadPair(handleOf("shifted"));
             runtime.unloadPair(handleOf("translated"));
 
@@ -276,6 +322,16 @@ int main(int argc, char** argv) {
                 require(movedPairs == translatedPairs && union_ == movedPairs &&
                         movedPairs.size() == (overlaps ? 1u : 0u), "A box offset differs from its translated copy");
             }
+            {
+                std::vector<float3> offsets;
+                for (const float dx : {1.0f, 0.49f, 2.6f, -1.0f, 0.75f, 2.25f, 0.0f}) offsets.push_back(make_float3(dx, 0, 0));
+                pierce::QueryOptions options;
+                options.expectedPairs = 1;
+                const auto sweep = runtime.sweepPair(handleOf("boxes"), options, offsets);
+                for (size_t i = 0; i < offsets.size(); ++i)
+                    require(sweep.points[i].resultCount == (offsets[i].x > 0.5f && offsets[i].x < 2.5f ? 1u : 0u),
+                            "A box sweep point differs from its translated copy");
+            }
             runtime.unloadPair(handleOf("boxes"));
         }
         {
@@ -293,7 +349,7 @@ int main(int argc, char** argv) {
             runtime.unloadPair(h);
         }
         std::cout << "PASS: 100 resident queries, full baseline/analytical pair equality, single-direction union, masked = filtered, "
-                     "offsets = translated copies, needle through slab, stable handles and indexes, "
+                     "offsets = translated copies, sweeps = single queries, needle through slab, stable handles and indexes, "
                      "5 reload cycles, stale handles, atomic failure, underestimated and zero results.\n"
                   << "Resident dataset GPU bytes: " << residentBytes << "; free bytes after queries 2/100: "
                   << afterSecond << "/" << afterHundred << "\n";

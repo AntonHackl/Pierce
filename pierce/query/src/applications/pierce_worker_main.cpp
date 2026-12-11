@@ -132,12 +132,35 @@ static std::string pairJson(const pierce::ResidentPair& p, int version) {
     return out.str();
 }
 // What this build runs under protocol 4. A request for anything else fails with code not_available.
+static std::string sweepJson(const pierce::SweepResult& sweep) {
+    std::ostringstream out;
+    out << "{\"sweepUs\":" << sweep.sweepUs << ",\"estimationUs\":" << sweep.estimationUs
+        << ",\"estimateCached\":" << (sweep.estimateCached ? "true" : "false")
+        << ",\"masksUs\":" << sweep.masksUs << ",\"estimatedPairCount\":" << sweep.estimatedPairCount
+        << ",\"sizedPairCount\":" << sweep.sizedPairCount << ",\"predicate\":\"overlap\",\"directions\":\""
+        << directionName(sweep.directions) << "\",\"selectedObjects\":[" << sweep.selectedObjectsA << ','
+        << sweep.selectedObjectsB << "],\"activeEdges\":[" << sweep.activeEdgesAToB << ',' << sweep.activeEdgesBToA
+        << "],\"sourceSelection\":[\"" << selectionName(sweep.sourceSelectionAToB) << "\",\""
+        << selectionName(sweep.sourceSelectionBToA) << "\"],\"points\":[";
+    for (size_t i = 0; i < sweep.points.size(); ++i) {
+        const auto& point = sweep.points[i];
+        out << (i ? "," : "") << "{\"offset\":[" << floatJson(point.offset.x) << ',' << floatJson(point.offset.y)
+            << ',' << floatJson(point.offset.z) << "],\"resultCount\":" << point.resultCount
+            << ",\"queryUs\":" << point.queryUs << ",\"traceUs\":" << point.traceUs
+            << ",\"hashAttempts\":" << point.hashAttempts << ",\"sizedPairCount\":" << point.sizedPairCount
+            << ",\"hashTableBytes\":" << point.hashTableBytes
+            << ",\"program\":\"" << (point.extendedProgram ? "extended" : "plain") << "\"}";
+    }
+    out << "]}";
+    return out.str();
+}
 static const char* capabilitiesJson() {
     return "{\"predicates\":[\"overlap\"],\"directions\":true,\"masks\":true,\"offset\":true,"
-           "\"sweep\":false,\"pairHits\":false,\"flags\":true}";
+           "\"sweep\":true,\"pairHits\":false,\"flags\":true}";
 }
 static std::string statusJson(pierce::QueryRuntime* runtime, long long initializationUs, int version,
-                              const pierce::RuntimeResult* query = nullptr, bool includeFlags = false) {
+                              const pierce::RuntimeResult* query = nullptr, bool includeFlags = false,
+                              const pierce::SweepResult* sweep = nullptr) {
     std::ostringstream out;
     out << "{\"runtimeInitializationUs\":" << initializationUs;
     if (version >= 4) out << ",\"protocolVersions\":[3,4],\"capabilities\":" << capabilitiesJson();
@@ -194,6 +217,7 @@ static std::string statusJson(pierce::QueryRuntime* runtime, long long initializ
             out << ']';
         }
     }
+    if (sweep) out << ",\"sweep\":" << sweepJson(*sweep);
     out << '}';
     return out.str();
 }
@@ -282,21 +306,37 @@ static std::optional<pierce::ObjectMask> parseMask(const boost::property_tree::p
         if (bytes[object >> 3] >> (object & 7) & 1) mask[object >> 5] |= 1u << (object & 31);
     return mask;
 }
-// offset: [dx, dy, dz], three finite numbers, applied in float32.
-static float3 parseOffset(const boost::property_tree::ptree& request) {
-    const auto node = request.get_child_optional("offset");
-    if (!node) return make_float3(0.0f, 0.0f, 0.0f);
+// An offset is [dx, dy, dz], three finite numbers, applied in float32.
+static float3 offsetValue(const boost::property_tree::ptree& node, const std::string& name) {
     std::vector<float> values;
-    for (const auto& item : *node) {
-        if (!item.first.empty() || !item.second.empty()) throw std::runtime_error("offset must be [dx, dy, dz]");
+    for (const auto& item : node) {
+        if (!item.first.empty() || !item.second.empty()) throw std::runtime_error(name + " must be [dx, dy, dz]");
         const auto number = item.second.get_value_optional<double>();
-        if (!number) throw std::runtime_error("offset must be [dx, dy, dz] numbers");
+        if (!number) throw std::runtime_error(name + " must be [dx, dy, dz] numbers");
         const double value = *number;
-        if (!std::isfinite(value) || std::abs(value) > 1e30) throw std::runtime_error("offset must be finite");
+        if (!std::isfinite(value) || std::abs(value) > 1e30) throw std::runtime_error(name + " must be finite");
         values.push_back(static_cast<float>(value));
     }
-    if (values.size() != 3) throw std::runtime_error("offset must be [dx, dy, dz]");
+    if (values.size() != 3) throw std::runtime_error(name + " must be [dx, dy, dz]");
     return make_float3(values[0], values[1], values[2]);
+}
+static float3 parseOffset(const boost::property_tree::ptree& request) {
+    const auto node = request.get_child_optional("offset");
+    return node ? offsetValue(*node, "offset") : make_float3(0.0f, 0.0f, 0.0f);
+}
+// A sweep's offsets: 1 to maxSweepOffsets of them, each [dx, dy, dz].
+constexpr size_t maxSweepOffsets = 1024;
+static std::vector<float3> parseOffsets(const boost::property_tree::ptree& request) {
+    const auto node = request.get_child_optional("offsets");
+    if (!node) throw std::runtime_error("A sweep needs offsets: [[dx, dy, dz], ...]");
+    std::vector<float3> offsets;
+    for (const auto& item : *node) {
+        if (!item.first.empty()) throw std::runtime_error("offsets must be a list of [dx, dy, dz]");
+        offsets.push_back(offsetValue(item.second, "offsets[" + std::to_string(offsets.size()) + "]"));
+    }
+    if (offsets.empty() || offsets.size() > maxSweepOffsets)
+        throw std::runtime_error("A sweep takes 1 to " + std::to_string(maxSweepOffsets) + " offsets");
+    return offsets;
 }
 // Protocol-4 query options this build does not run yet are named, validated, and refused as not_available.
 static void checkVersion4Options(const boost::property_tree::ptree& request) {
@@ -354,6 +394,7 @@ int main(int argc, char** argv) {
             const auto command = request.get<std::string>("command");
             checkFields(request, version, command);
             std::optional<pierce::RuntimeResult> query;
+            std::optional<pierce::SweepResult> sweep;
             bool includeFlags = false;
             if (command == "load") {
                 auto key = request.get<std::string>("key");
@@ -385,7 +426,19 @@ int main(int argc, char** argv) {
                 if (request.get<bool>("includePairs", false)) query = std::move(result);
             } else if (command == "sweep") {
                 if (version < 4) throw std::runtime_error("Unknown command");
-                throw NotAvailable("sweep is not available in this build");
+                if (!runtime) throw std::runtime_error("Load a pair before sweeping");
+                checkVersion4Options(request);
+                pierce::QueryOptions options;
+                options.directions = parseDirections(request);
+                options.collectAllHits = request.get<bool>("collectAllHits", false);
+                options.expectedPairs = request.get<long long>("expectedPairCount", 0);
+                const auto handle = request.get<std::string>("pairHandle");
+                const auto& resident = runtime->pair(handle);
+                const auto maskA = parseMask(request, "maskA", *resident.a);
+                const auto maskB = parseMask(request, "maskB", *resident.b);
+                if (maskA) options.maskA = &*maskA;
+                if (maskB) options.maskB = &*maskB;
+                sweep = runtime->sweepPair(handle, options, parseOffsets(request));
             } else if (command == "unload") {
                 if (!runtime) throw std::runtime_error("Pair is unloaded");
                 runtime->unloadPair(request.get<std::string>("pairHandle"));
@@ -394,7 +447,8 @@ int main(int argc, char** argv) {
                 shutdown = true;
             } else if (command != "status") throw std::runtime_error("Unknown command");
             protocol << "{\"version\":" << version << ",\"id\":" << quote(id) << ",\"ok\":true,\"data\":"
-                     << statusJson(runtime.get(), initializationUs, version, query ? &*query : nullptr, includeFlags)
+                     << statusJson(runtime.get(), initializationUs, version, query ? &*query : nullptr, includeFlags,
+                                   sweep ? &*sweep : nullptr)
                      << "}\n" << std::flush;
         } catch (const pierce::MemoryBudgetExceeded& error) {
             const auto& point = error.checkpoint;

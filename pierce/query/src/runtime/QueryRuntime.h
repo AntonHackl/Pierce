@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -98,6 +99,29 @@ struct RuntimeResult {
     SourceSelection sourceSelectionAToB = SourceSelection::All, sourceSelectionBToA = SourceSelection::All;
     float3 offset = make_float3(0.0f, 0.0f, 0.0f);
 };
+// One offset of a sweep: the pair count the join finds with A moved by `offset`, and what it cost.
+struct SweepPoint {
+    float3 offset = make_float3(0.0f, 0.0f, 0.0f);
+    Bytes resultCount = 0, hashAttempts = 0, hashTableBytes = 0;
+    // Pair count the table was sized for when this offset started: the sweep's sizing, or, after a regrow at an
+    // earlier offset, the grown table's room (half its slots). hashAttempts > 1 means this offset regrew it.
+    Bytes sizedPairCount = 0;
+    // From the offset's start to its count on the host (clearing the table, tracing, any regrow, counting),
+    // and the traces within it.
+    long long queryUs = 0, traceUs = 0;
+    bool extendedProgram = false;
+};
+struct SweepResult {
+    std::vector<SweepPoint> points;
+    // The whole sweep, from the request's start to the last count, including the estimate and the masks.
+    long long sweepUs = 0, estimationUs = 0, masksUs = 0;
+    // The grid estimate is computed by a pair's first sweep and reused by later ones (estimationUs 0).
+    bool estimateCached = false;
+    Bytes estimatedPairCount = 0, sizedPairCount = 0;
+    TraceDirections directions = TraceDirections::Both;
+    Bytes activeEdgesAToB = 0, activeEdgesBToA = 0, selectedObjectsA = 0, selectedObjectsB = 0;
+    SourceSelection sourceSelectionAToB = SourceSelection::All, sourceSelectionBToA = SourceSelection::All;
+};
 struct ResidentPair {
     std::string key, handle, pathA, pathB;
     std::shared_ptr<ResidentDataset> a, b;
@@ -113,6 +137,8 @@ struct ResidentPair {
     bool extendedProgram = false;
     SourceSelection sourceSelectionAToB = SourceSelection::All, sourceSelectionBToA = SourceSelection::All;
     float3 offset = make_float3(0.0f, 0.0f, 0.0f);
+    // The grid estimate for sweeps, from the pair's first sweep. Plain queries compute their own every time.
+    std::optional<long long> sweepEstimate;
     size_t allocatedBytes() const { return a == b ? a->allocatedBytes() : checkedAdd(a->allocatedBytes(), b->allocatedBytes()); }
 };
 // All operations run on one owning thread. Declaration order destroys resident
@@ -144,6 +170,11 @@ public:
     // leaves out an object, or a nonzero offset, both directions run the extended program; selecting the source
     // edges is timed as masksUs.
     RuntimeResult queryPair(const std::string& handle, const QueryOptions& options);
+    // The pair count for each offset (options.offset is ignored), as queryPair would find it with that offset
+    // and the same options, without downloading pairs. The masks are set up once, one table serves every offset
+    // (cleared in between; a regrow keeps the larger table for the offsets after it), and the grid estimate is
+    // cached on the pair. Does not change the pair's lastResult or the completed query count.
+    SweepResult sweepPair(const std::string& handle, const QueryOptions& options, const std::vector<float3>& offsets);
     const ResidentPair& pair(const std::string& handle) const;
     const auto& pairs() const { return pairs_; }
     size_t datasetBytes() const;

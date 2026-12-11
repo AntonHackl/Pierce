@@ -45,6 +45,7 @@ Requests contain `version: 3`, a nonempty string `id`, and `command`:
 | --- | --- | --- |
 | `load` | `key`, `mesh1`, `mesh2` | Atomically register a pair, or reuse the same key/paths |
 | `query` | `pairHandle`, optional `expectedPairCount`, `collectAllHits`, `includePairs`, `directions` | Query that pair's A/B collections |
+| `sweep` | version 4 only: `pairHandle`, `offsets`, optional query fields (see Sweep) | Count one pair's results for many offsets |
 | `unload` | `pairHandle` | Remove only that pair |
 | `status` | none | Observe registry, counters, memory, and allocation checkpoints |
 | `shutdown` | none | Release all resources and exit after replying |
@@ -99,7 +100,7 @@ version-4-only field (`predicate`, `containment`, `offset`, `maskA`, `maskB`, `i
 
 A field the protocol names but this build cannot run yet fails with `code: "not_available"` (the request is
 validated first). `status.capabilities` lists what this build runs:
-`{"predicates": ["overlap"], "directions": true, "masks": true, "offset": true, "sweep": false,
+`{"predicates": ["overlap"], "directions": true, "masks": true, "offset": true, "sweep": true,
 "pairHits": false, "flags": true}`. `predicates` containing `containment` is the containment capability.
 `status.protocolVersions` is `[3, 4]`. Both appear in version-4 replies only.
 
@@ -127,8 +128,6 @@ Both directions share one set of raw-hit counters, so a `both` query reports onl
 splitting them would add work to the plain query. The per-direction counts come from the single-direction
 queries.
 
-The version-4 command `sweep` (one request, many offsets) is named but not available in this build.
-
 ### Offset
 
 `offset: [dx, dy, dz]` answers the join as if A were translated by that vector (B stays). Nothing is rebuilt
@@ -146,6 +145,46 @@ The result equals the plain query on a copy of A translated by the offset, excep
 within float32 rounding of contact: the moved rays and a translated copy round differently (A's edges match a
 translated copy bit for bit, B's edges against unmoved A do not). `pierce_runtime_verify` checks this equality
 away from contact.
+
+### Sweep
+
+`sweep` (version 4 only) answers one pair for many offsets in one request and returns a pair count per offset,
+not the pairs. It takes `pairHandle` and `offsets`, 1 to 1024 entries of `[dx, dy, dz]` (each read like a
+query's `offset`), plus the query fields `expectedPairCount`, `collectAllHits`, `directions`, `predicate`
+(`overlap`), `maskA` and `maskB`. Each count equals the `resultCount` of a query with that offset and the same
+fields.
+
+A sweep saves the work that does not change between offsets. The masks are uploaded and the source edges
+selected once. One hash table, with its counters and output buffer, serves every offset and is cleared
+between them. The grid estimate is computed by the pair's first sweep and reused by its later ones (a query
+still computes its own every time). The table is sized for `expectedPairCount`, or else the estimate, which
+ignores masks and moves. An offset that overflows the table regrows it, and the larger table is kept for the
+offsets after it.
+
+The reply's `data` is the status snapshot with an added `sweep`:
+
+| Field | Meaning |
+| --- | --- |
+| `sweepUs` | The whole command, from its start to the last count: estimate, masks, allocation and every offset |
+| `estimationUs`, `estimateCached` | The grid estimate's time, or 0 and `true` when an earlier sweep of the pair computed it |
+| `masksUs` | Uploading the masks and selecting the source edges, once (0 without masks) |
+| `estimatedPairCount`, `sizedPairCount` | The grid estimate, and the pair count the table was first sized for |
+| `predicate`, `directions`, `selectedObjects`, `activeEdges`, `sourceSelection` | As in `lastResult` |
+| `points` | One entry per offset, in request order (below) |
+
+| Point field | Meaning |
+| --- | --- |
+| `offset` | The offset, as float32 values written to read back exactly |
+| `resultCount` | Unique pairs found with A moved by the offset |
+| `queryUs` | From the offset's start to its count on the host: clearing the table, the traces, any regrow, counting |
+| `traceUs` | The traces within `queryUs` |
+| `hashAttempts` | 1, or more when this offset regrew the table |
+| `sizedPairCount` | The pair count the table was sized for when this offset started: the sweep's sizing, or, after a regrow at an earlier offset, half the grown table's slots |
+| `hashTableBytes` | The table's size after this offset |
+| `program` | `plain` for a zero offset without masks, otherwise `extended` |
+
+A point's `queryUs` is not a query's `queryExecutionUs`: a query also estimates, allocates its table and
+downloads its pairs. A sweep changes no pair's `lastResult` or `completedQueries`.
 
 ### Masks
 
@@ -204,8 +243,9 @@ cube workload, 100 full-pair comparisons, single-direction runs whose union equa
 queries equal to the filtered full result (source and target masks alone and together, single directions,
 a forced regrow, list and bitmask source selection, a full mask running the plain program, an empty mask, a
 wrong-sized mask), offsets equal to translated copies away from contact (the cube workload moved back from a
-10 km shift; two boxes moved into overlap, short of it and past it, both directions together and apart), a
-needle through a slab found from the needle's edges only, reloads, failure paths, underestimated queries that
+10 km shift; two boxes moved into overlap, short of it and past it, both directions together and apart),
+sweeps whose counts equal the single queries (with a regrow at one offset kept for the next, masks, and the
+cached estimate), a needle through a slab found from the needle's edges only, reloads, failure paths, underestimated queries that
 require hash growth, and zero results.
 
 `pierce_multi_verify small-a small-b large-a large-b small.csv large.csv` checks
