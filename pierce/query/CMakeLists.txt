@@ -101,6 +101,8 @@ set(SCAN_UTILS_SOURCE ${CUDA_DIR}/scan_utils.cu)
 set(ESTIMATED_INTERSECTION_SOURCE ${CUDA_DIR}/estimated_intersection.cu)
 set(ESTIMATED_OVERLAP_SOURCE ${CUDA_DIR}/estimated_overlap.cu)
 set(MESH_CONTAINMENT_SOURCE ${CUDA_DIR}/mesh_containment.cu)
+# The worker's containment test (pierce_worker); the CLI keeps mesh_containment.cu.
+set(RUNTIME_CONTAINMENT_SOURCE ${CUDA_DIR}/runtime_containment.cu)
 
 # Application Sources
 set(MESH_OVERLAP_APP_SOURCE ${SRC_DIR}/applications/pierce_overlap_two_pass_main.cpp)
@@ -142,9 +144,10 @@ set(OPTIX_MODULE_EXTENSION ".ptx")
 set(OPTIX_PROGRAM_TARGET "--ptx")
 
 NVCUDA_COMPILE_MODULE(
-    SOURCES       ${CUDA_SOURCES} ${MESH_CONTAINMENT_SOURCE}
+    SOURCES       ${CUDA_SOURCES} ${MESH_CONTAINMENT_SOURCE} ${RUNTIME_CONTAINMENT_SOURCE}
     DEPENDENCIES  ${RAYTRACING_DIR}/MeshOverlapEdgesLaunchParams.h ${CUDA_DIR}/optix_common_shaders.cuh
                   ${CUDA_DIR}/mesh_containment.h ${CMAKE_CURRENT_SOURCE_DIR}/../common/include/common.h
+                  ${RAYTRACING_DIR}/RuntimeContainmentLaunchParams.h
     TARGET_PATH   ${PTX_OUTPUT_DIR}
     EXTENSION     "${OPTIX_MODULE_EXTENSION}"
     GENERATED_FILES PTX_FILES
@@ -160,8 +163,10 @@ add_library(pierce_query_runtime STATIC
     ${SRC_DIR}/runtime/OverlapQuery.cpp
     ${SRC_DIR}/runtime/QueryRuntime.cpp
     ${SRC_DIR}/runtime/OverlapEstimation.cpp
+    ${SRC_DIR}/runtime/ContainmentData.cpp
     ${RUNTIME_SOURCES} ${TIMER_SOURCE} ${OPTIX_SOURCES} ${GEOMETRY_SOURCES}
     ${RAYTRACING_DIR}/MeshOverlapEdgesLauncher.cpp
+    ${RAYTRACING_DIR}/RuntimeContainmentLauncher.cpp
     ${MESH_QUERY_DEDUP_SOURCE} ${SCAN_UTILS_SOURCE} ${ESTIMATED_OVERLAP_SOURCE}
     ${CUDA_DIR}/mesh_overlap_masks.cu)
 add_executable(pierce_overlap_two_pass ${MESH_OVERLAP_APP_SOURCE})
@@ -272,6 +277,7 @@ set(MESH_OVERLAP_EDGES_PTX_FILE "${PTX_OUTPUT_DIR}/mesh_overlap_edges${OPTIX_MOD
 set(MESH_INTERSECTION_PTX_FILE "${PTX_OUTPUT_DIR}/mesh_intersection${OPTIX_MODULE_EXTENSION}")
 set(MESH_INTERSECTION_ANYHIT_PTX_FILE "${PTX_OUTPUT_DIR}/mesh_intersection_anyhit${OPTIX_MODULE_EXTENSION}")
 set(MESH_CONTAINMENT_PTX_FILE "${PTX_OUTPUT_DIR}/mesh_containment${OPTIX_MODULE_EXTENSION}")
+set(RUNTIME_CONTAINMENT_PTX_FILE "${PTX_OUTPUT_DIR}/runtime_containment${OPTIX_MODULE_EXTENSION}")
 
 # Copy PTX artifacts into the runtime bin directory whenever PTX outputs change.
 # Relying only on POST_BUILD copy commands is fragile because PTX can change
@@ -291,6 +297,9 @@ add_custom_target(copy_ptx ALL
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${MESH_CONTAINMENT_PTX_FILE}"
         "${RUNTIME_PTX_DIR}/mesh_containment${OPTIX_MODULE_EXTENSION}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${RUNTIME_CONTAINMENT_PTX_FILE}"
+        "${RUNTIME_PTX_DIR}/runtime_containment${OPTIX_MODULE_EXTENSION}"
     DEPENDS ${PTX_FILES}
     COMMENT "Copying PTX files to runtime bin directory..."
 )

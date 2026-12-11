@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iostream>
 #include <algorithm>
+#include <map>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -56,6 +57,14 @@ static GeometryData translated(GeometryData g, float dx) {
     for (auto& edge : g.edges.edgeEnds) edge.x += dx;
     g.grid.hasGrid = false;
     return g;
+}
+// The pairs of a result with their flags (0 for every pair of an overlap query).
+static std::map<std::pair<int, int>, int> flagged(const pierce::RuntimeResult& result) {
+    std::map<std::pair<int, int>, int> out;
+    for (size_t i = 0; i < result.pairs.size(); ++i)
+        require(out.emplace(std::make_pair(result.pairs[i].object_id_mesh1, result.pairs[i].object_id_mesh2),
+                            result.flags.empty() ? 0 : result.flags[i]).second, "Duplicate results");
+    return out;
 }
 // Checks a pair-hits result against the datasets on file: the rays are exactly the objects' edges (A's moved by
 // moveA), and every hit's edge is one of those rays, its triangle belongs to the target object with the vertices on
@@ -437,8 +446,154 @@ int main(int argc, char** argv) {
                     "The needle through the slab was not found from the needle's side only");
             runtime.unloadPair(h);
         }
+        {
+            // Containment and intersection. A: a closed box [0,10]^3 (object 0) and an open box [20,30]^3 without
+            // its top (object 1). B: a box inside A0 (0), a box inside the open box (1), a box crossing A0's face
+            // x = 10 (2), a box flush on that face from outside (3) and a box outside both (4).
+            GeometryData outer = boxes({{0, make_float3(0, 0, 0), make_float3(10, 10, 10)},
+                                        {1, make_float3(20, 20, 20), make_float3(30, 30, 30)}});
+            {
+                GeometryData open = outer;
+                open.indices.clear();
+                open.triangleToObject.clear();
+                for (size_t i = 0; i < outer.indices.size(); ++i) {
+                    const auto& tri = outer.indices[i];
+                    const bool top = outer.triangleToObject[i] == 1 && outer.vertices[tri.x].z == 30.0f &&
+                                     outer.vertices[tri.y].z == 30.0f && outer.vertices[tri.z].z == 30.0f;
+                    if (top) continue;
+                    open.indices.push_back(tri);
+                    open.triangleToObject.push_back(outer.triangleToObject[i]);
+                }
+                require(open.indices.size() == 22, "The open box fixture");
+                open.totalTriangles = open.indices.size();
+                outer = std::move(open);
+            }
+            const GeometryData inner = boxes({{0, make_float3(4, 4, 4), make_float3(6, 6, 6)},
+                                              {1, make_float3(24, 24, 24), make_float3(26, 26, 26)},
+                                              {2, make_float3(9, 4, 4), make_float3(11, 5, 5)},
+                                              {3, make_float3(10, 6, 6), make_float3(11, 7, 7)},
+                                              {4, make_float3(40, 40, 40), make_float3(41, 41, 41)}});
+            const auto pathOuter = write(".outer.pre", outer), pathInner = write(".inner.pre", inner);
+            runtime.loadPair("contain", pathOuter, pathInner);
+            runtime.loadPair("contain-swapped", pathInner, pathOuter);
+            auto query = [&](const std::string& key, pierce::Predicate predicate, pierce::ContainmentDirection direction,
+                             pierce::QueryOptions options = {}) {
+                options.predicate = predicate;
+                options.containment = direction;
+                if (!options.expectedPairs) options.expectedPairs = 8;
+                return runtime.queryPair(handleOf(key), options);
+            };
+            using P = pierce::Predicate;
+            using D = pierce::ContainmentDirection;
+            auto allFlags = [](const pierce::RuntimeResult& r, int flag) {
+                return std::all_of(r.flags.begin(), r.flags.end(), [flag](unsigned char f) { return f == flag; }) &&
+                       r.flags.size() == r.pairs.size();
+            };
+            const auto overlap = pairs(query("contain", P::Overlap, D::BInA));
+            require(overlap.count({0, 2}) && !overlap.count({0, 0}) && !overlap.count({1, 1}) && !overlap.count({0, 4}),
+                    "Containment fixture: the overlap pairs");
+            const auto bInA = query("contain", P::Containment, D::BInA);
+            require(pairs(bInA) == Pairs{{0, 0}} && allFlags(bInA, pierce::flagBInsideA) && bInA.bInA.tested &&
+                    !bInA.aInB.tested, "B inside A: the box inside the closed box, and nothing else");
+            require(bInA.bInA.containers == 1 && bInA.bInA.containersSkipped == 1 && bInA.bInA.containees == 5 &&
+                    bInA.bInA.overflowed == 0 && bInA.overlapPairCount == overlap.size(),
+                    "B inside A: the open box is skipped, not a container");
+            for (const auto& pair : bInA.ambiguousPairs)
+                require(!(pair.object_id_mesh1 == 0 && pair.object_id_mesh2 == 0), "The inside pair was ambiguous");
+            const auto aInB = query("contain", P::Containment, D::AInB);
+            require(aInB.pairs.empty() && aInB.aInB.containers == 5 && aInB.aInB.containersSkipped == 0,
+                    "A inside B: the small boxes contain nothing");
+            const auto both = query("contain", P::Intersection, D::BInA);
+            Pairs union_ = overlap;
+            union_.insert({0, 0});
+            const auto bothFlags = flagged(both);
+            require(pairs(both) == union_ && bothFlags.at({0, 0}) == pierce::flagBInsideA && both.bInA.tested &&
+                    both.aInB.tested, "Intersection = overlap and containment");
+            for (const auto& pair : overlap) require(bothFlags.at(pair) == 0, "Intersection flagged an overlap pair");
+
+            // The other orientation: A's box inside B's.
+            const auto swappedOverlap = pairs(query("contain-swapped", P::Overlap, D::BInA));
+            const auto swappedAInB = query("contain-swapped", P::Containment, D::AInB);
+            require(pairs(swappedAInB) == Pairs{{0, 0}} && allFlags(swappedAInB, pierce::flagAInsideB) &&
+                    swappedAInB.aInB.containersSkipped == 1, "A inside B: the box inside the closed box");
+            require(query("contain-swapped", P::Containment, D::BInA).pairs.empty(), "B inside A on the swapped pair");
+            const auto swappedBoth = query("contain-swapped", P::Intersection, D::BInA);
+            Pairs swappedUnion = swappedOverlap;
+            swappedUnion.insert({0, 0});
+            require(pairs(swappedBoth) == swappedUnion && flagged(swappedBoth).at({0, 0}) == pierce::flagAInsideB,
+                    "Intersection = overlap and containment, swapped");
+
+            // The flush box (B3) touches A0's face from outside: never inside, in either query.
+            require(!pairs(bInA).count({0, 3}) && (!bothFlags.count({0, 3}) || bothFlags.at({0, 3}) == 0),
+                    "The flush box was reported inside");
+
+            // Masks select containees and containers; the counts follow.
+            pierce::ObjectMask onlyB1(1, 1u << 1), noA0(1, 1u << 1);
+            pierce::QueryOptions masked;
+            masked.maskB = &onlyB1;
+            const auto maskedB = query("contain", P::Containment, D::BInA, masked);
+            require(maskedB.pairs.empty() && maskedB.bInA.containees == 1, "Masked containment: containees");
+            masked.maskB = nullptr;
+            masked.maskA = &noA0;
+            const auto maskedA = query("contain", P::Containment, D::BInA, masked);
+            require(maskedA.pairs.empty() && maskedA.bInA.containers == 0 && maskedA.bInA.containersSkipped == 1,
+                    "Masked containment: containers");
+
+            // Offsets equal translated copies: at +0.5 A0 still holds B0 (B2, B3 cross its face); at +5 B0 crosses
+            // and B2, B3 lie inside; at +100 nothing is inside.
+            for (const float dx : {0.5f, 5.0f, 100.0f}) {
+                pierce::QueryOptions moved;
+                moved.offset = make_float3(dx, 0.0f, 0.0f);
+                const auto movedPairs = flagged(query("contain", P::Intersection, D::BInA, moved));
+                const auto copy = write(".outer-moved.pre", translated(outer, dx));
+                runtime.loadPair("contain-translated", copy, pathInner);
+                const auto copyPairs = flagged(query("contain-translated", P::Intersection, D::BInA));
+                runtime.unloadPair(handleOf("contain-translated"));
+                require(movedPairs == copyPairs, "Moved containment differs from its translated copy");
+                Pairs insidePairs;
+                for (const auto& [pair, flag] : movedPairs) if (flag) insidePairs.insert(pair);
+                const Pairs wanted = dx == 0.5f ? Pairs{{0, 0}} : dx == 5.0f ? Pairs{{0, 2}, {0, 3}} : Pairs{};
+                require(insidePairs == wanted, "Moved containment: the inside pairs");
+            }
+
+            // An inward-wound closed box contains just the same (the winding number is -1 instead of +1).
+            GeometryData flipped = boxes({{0, make_float3(0, 0, 0), make_float3(10, 10, 10)}});
+            for (auto& tri : flipped.indices) std::swap(tri.y, tri.z);
+            runtime.loadPair("contain-flipped", write(".flipped.pre", flipped), pathInner);
+            require(pairs(query("contain-flipped", P::Containment, D::BInA)) == Pairs{{0, 0}},
+                    "An inward-wound box did not contain");
+            runtime.unloadPair(handleOf("contain-flipped"));
+            runtime.unloadPair(handleOf("contain"));
+            runtime.unloadPair(handleOf("contain-swapped"));
+        }
+        {
+            // Every predicate regrows the overlap table and tests containment in the attempt that succeeded: sized
+            // for 1 pair, the cube workload's 5000 pairs overflow it, and the result equals the query sized right.
+            runtime.loadPair("contain-cubes", argv[1], argv[2]);
+            using P = pierce::Predicate;
+            using D = pierce::ContainmentDirection;
+            for (const auto& [predicate, direction] : {std::make_pair(P::Containment, D::BInA),
+                                                       std::make_pair(P::Containment, D::AInB),
+                                                       std::make_pair(P::Intersection, D::BInA)}) {
+                pierce::QueryOptions options;
+                options.predicate = predicate;
+                options.containment = direction;
+                options.expectedPairs = 1;
+                const auto grown = runtime.queryPair(handleOf("contain-cubes"), options);
+                options.expectedPairs = expected.size();
+                const auto sized = runtime.queryPair(handleOf("contain-cubes"), options);
+                require(grown.hashAttempts > 1 && sized.hashAttempts == 1 && flagged(grown) == flagged(sized) &&
+                        grown.overlapPairCount == expected.size() && sized.overlapPairCount == expected.size(),
+                        "A regrown containment query differs from the one sized right");
+                if (predicate == P::Intersection)
+                    for (const auto& pair : expected) require(flagged(grown).count(pair), "Intersection lost an overlap pair");
+            }
+            runtime.unloadPair(handleOf("contain-cubes"));
+        }
         std::cout << "PASS: 100 resident queries, full baseline/analytical pair equality, single-direction union, masked = filtered, "
-                     "offsets = translated copies, sweeps = single queries, pair hits on file, needle through slab, stable handles and indexes, "
+                     "offsets = translated copies, sweeps = single queries, pair hits on file, needle through slab, "
+                     "containment both ways with intersection = union (open boxes skipped, flush box not inside, masks, "
+                     "offsets = translated copies, inward winding, regrow for every predicate), stable handles and indexes, "
                      "5 reload cycles, stale handles, atomic failure, underestimated and zero results.\n"
                   << "Resident dataset GPU bytes: " << residentBytes << "; free bytes after queries 2/100: "
                   << afterSecond << "/" << afterHundred << "\n";

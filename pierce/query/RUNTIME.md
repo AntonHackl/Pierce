@@ -98,22 +98,27 @@ version-4-only field (`predicate`, `containment`, `offset`, `maskA`, `maskB`, `i
 | `includeFlags` | boolean | With `includePairs`, adds `resultFlags` |
 | `collectPairHits` | `{objectA, objectB, limit}` | Returns the edge rays and hits between two objects (see Pair hits) |
 
-A field the protocol names but this build cannot run yet fails with `code: "not_available"` (the request is
+A field the protocol names but this build cannot run fails with `code: "not_available"` (the request is
 validated first). `status.capabilities` lists what this build runs:
-`{"predicates": ["overlap"], "directions": true, "masks": true, "offset": true, "sweep": true,
-"pairHits": true, "flags": true}`. `predicates` containing `containment` is the containment capability.
+`{"predicates": ["overlap", "containment", "intersection"], "containment": true, "directions": true,
+"masks": true, "offset": true, "sweep": true, "pairHits": true, "flags": true}`. `containment` (and the two
+predicates) need `runtime_containment.ptx` next to `mesh_overlap_edges.ptx`; a build without it reports
+`"predicates": ["overlap"], "containment": false` and answers those predicates with `not_available`.
 `status.protocolVersions` is `[3, 4]`. Both appear in version-4 replies only.
 
 `resultFlags` holds one integer per pair, in `resultPairs` order: bit 1 = found from A's edges, 2 = from B's
 edges, 4 = A inside B, 8 = B inside A. A query never sets bits 1 and 2: they come from the two
 single-direction queries (`directions`), which the client runs separately so the overlap query keeps its
-code path. Bits 4 and 8 belong to the containment and intersection predicates; overlap sets no bits.
+code path. Bits 4 and 8 are set on the inside pairs of the containment and intersection predicates (see
+Containment and intersection); overlap sets no bits.
 
 In version-4 replies, a pair's non-null `lastResult` also has:
 
 | Field | Meaning |
 | --- | --- |
 | `predicate` | The predicate the query ran |
+| `containment` | Containment and intersection only: the test's counts and times (see Containment and intersection) |
+| `containmentAmbiguous`, `containmentOverflow` | Containment and intersection only: ambiguous pairs and overflowed containees, summed over the tested directions |
 | `directions` | `both`, `aToB` or `bToA` |
 | `program` | `plain` (the unrestricted program) or `extended` (a restricted query, see Masks) |
 | `selectedObjects` | `[a, b]`: objects selected on each side (the dataset's object count without a mask) |
@@ -122,7 +127,9 @@ In version-4 replies, a pair's non-null `lastResult` also has:
 | `activeEdges` | `[a, b]`: edges that traced a ray from A (against B) and from B (against A); 0 for a direction not traced |
 | `rawHitsByDirection` | `[a, b]` raw hits per direction, when a single direction was traced; `null` for `both` |
 
-`phaseTimingsUs` gains `masks` (0 without masks). Each dataset in `datasets` gains `objectCount`.
+`phaseTimingsUs` gains `masks` (0 without masks) and `containment` (0 for an overlap query). Each dataset in
+`datasets` gains `objectCount` and `containment` (null until a containment or intersection query has used the
+dataset), and `status` gains `containmentGpuBytes`.
 
 Both directions share one set of raw-hit counters, so a `both` query reports only their sum (`rawHitCount`);
 splitting them would add work to the plain query. The per-direction counts come from the single-direction
@@ -151,8 +158,8 @@ away from contact.
 `sweep` (version 4 only) answers one pair for many offsets in one request and returns a pair count per offset,
 not the pairs. It takes `pairHandle` and `offsets`, 1 to 1024 entries of `[dx, dy, dz]` (each read like a
 query's `offset`), plus the query fields `expectedPairCount`, `collectAllHits`, `directions`, `predicate`
-(`overlap`), `maskA` and `maskB`. Each count equals the `resultCount` of a query with that offset and the same
-fields.
+(`overlap` only: containment and intersection fail with `not_available`), `maskA` and `maskB`. Each count
+equals the `resultCount` of a query with that offset and the same fields.
 
 A sweep saves the work that does not change between offsets. The masks are uploaded and the source edges
 selected once. One hash table, with its counters and output buffer, serves every offset and is cleared
@@ -210,6 +217,82 @@ edge's start to the crossing, so the crossing is `start + t * (end - start) / |e
 equals the query's `rawHitCount`. The pair itself is in `resultPairs` (with `includePairs`): `[objectA,
 objectB]` when the join finds it, nothing otherwise, and then there are no hits.
 
+### Containment and intersection
+
+`predicate: "containment"` returns the pairs in which one object lies inside the other without their surfaces
+crossing: with `containment: "bInA"` (the default) an object of B inside one of A, with `"aInB"` an object of A
+inside one of B. Pairs are `[a, b]` either way. `predicate: "intersection"` returns the overlap pairs and the
+inside pairs of both directions, the pairs whose solids share a point. Both trace the two overlap directions
+(send no `directions`), combine with `maskA`, `maskB`, `offset`, `expectedPairCount` and `collectAllHits`, and
+do not combine with `collectPairHits`.
+
+The worker's test is its own, in `runtime_containment.cu`. The `pierce_containment` CLI keeps its test (one +Z
+parity ray from the first vertex of each B object) unchanged, because the paper's benchmarks run it.
+
+- **Overlap first.** The query runs the overlap join exactly as an overlap query with the same fields. In the
+  attempt whose hash table did not overflow (after any regrow), and before that table is freed, it tests
+  containment and looks every candidate pair up in that table: a pair whose surfaces cross is an overlap pair,
+  never a containment pair. The lookup probes as far as an insert can (5000 slots), so it is exact.
+- **Containers must be closed and consistently wound.** Every edge of the object's triangles must be used as
+  often in one direction as in the other, after welding vertices at equal positions. Only then is the winding
+  number of a point well defined. Other objects (an open wall surface, a skin side) cannot contain anything: they
+  are skipped and counted (`containersSkipped`). In the demo bundle (741732c2, checked with numpy on the
+  `.pre` files), 1,360 of 1,362 structure objects and 13,988 of 15,053 architecture objects qualify, and so do
+  all 1,284 openings; no skin object does.
+- **Three sample points per containee.** These are the centroids of three of the object's larger triangles,
+  chosen far apart, each moved into the object by about 1e-4 of its box diagonal (against the outward normal
+  of a closed object, towards its box centre otherwise; at most a quarter of its thinnest box extent). Moving
+  in keeps a point off a surface that the containee shares with a container: a box flush on a wall is tested
+  from just inside the box, and that point is outside the wall.
+- **Signed crossings along one skewed direction.** From each point one ray goes along a fixed direction,
+  (0.4163, 0.5419, 0.7302) normalised, which no axis-aligned face or edge is parallel to. Each crossed triangle
+  adds +1 or -1 (front or back face) to the crossed container's count for that point, which gives the point's
+  winding number. A point is inside a container when the number is nonzero. That holds in either winding
+  orientation, and also where overlapping shells of one object are counted twice. Only containers whose box
+  strictly contains the point are counted.
+- **Inside or ambiguous.** A pair is inside when all three points are inside and ambiguous when some are and
+  some are not. Ambiguous pairs are not in the result; they are counted (`ambiguous`) and listed in
+  `ambiguousPairs`. An offset moves the points (B's by -offset against A, A's by +offset against B). Masks
+  select the containees on one side and the containers on the other.
+- **Slots.** One thread per containee holds up to 64 candidate containers. Containees with more are rerun with
+  512 (`reruns`). Those with even more are counted (`overflow`) and their pairs are missing.
+
+The reply:
+
+| Field | Meaning |
+| --- | --- |
+| `resultPairs` | Containment: the inside pairs, ascending. Intersection: the overlap pairs (in the order an overlap query returns them), then the inside pairs, ascending |
+| `resultFlags` | With `includeFlags`: 0 for an overlap pair, 8 for B inside A, 4 for A inside B (12 for both: coincident objects) |
+| `ambiguousPairs` | With `includePairs`: `[a, b, flag]` per ambiguous pair, `flag` the direction tested (4 or 8) |
+| `lastResult.containment.direction` | `bInA` or `aInB` (containment), `both` (intersection) |
+| `lastResult.containment.overlapPairCount` | The overlap pairs the query found (in the result only for intersection) |
+| `lastResult.containment.setupUs` | Building the containment pipeline and the datasets' containment data before the timer started; 0 once both exist |
+| `lastResult.containment.bInA`, `.aInB` | Per tested direction (null otherwise): `containees` (selected, with triangles), `containers` (selected and closed), `containersSkipped` (selected, with triangles, not closed), `inside`, `ambiguous`, `reruns`, `overflow`, `us` |
+
+`resultCount` counts the result pairs. `phaseTimingsUs.containment` (all tested directions) lies inside
+`queryExecutionUs` and `benchmarkPhaseSumUs`; `setupUs` does not.
+
+The containment data of a dataset (per object: a closed flag, a box and three sample points, 61 bytes) is built
+on the host from the uploaded mesh the first time a containment or intersection query uses the dataset. It is
+budget-checked as stage `containment_data`, reported in `datasets[].containment` (`gpuBytes`, `buildUs`,
+`objectsWithTriangles`, `closedObjects`) and in `containmentGpuBytes`, and is not part of `allocatedBytes` or
+`datasetGpuBytes`. Launches cover at most 16,384 containees (2,048 in the rerun); their slots, output and
+counters are budget-checked as stage `query_containment` and freed after the query.
+
+Cost, measured on the demo bundle at `c1d3c26` (RTX 5070 Laptop, 2026-12-11, median of 5 runs per cell):
+
+- **Per query.** The containment test adds 1.0–5.6 ms to a query (`phaseTimingsUs.containment` of an
+  intersection query, both directions). An intersection query takes 4.3–13.0 ms where the overlap query takes
+  2.6–8.7 ms. A plain overlap query is unaffected: the A8 gate passed on all 15 cells.
+- **Once per dataset.** Building a dataset's containment data took 2.1 ms (openings) to 2.9 s (ventilation,
+  11,406 objects), on the host. The seven datasets hold 4.3 MB of it, next to 3.97 GB of dataset buffers.
+- **Warm-up.** The first containment or intersection query on a dataset pays this as `setupUs`, outside its
+  timer. Warm up with one intersection query per pair before timing.
+
+On the 15 cells, every inside pair agreed with an independent check: numpy winding numbers of the containee's
+vertices against the container, on every pair whose boxes nest. No pair was ambiguous and no containee was
+rerun.
+
 ### Masks
 
 `maskA` and `maskB` restrict a query to selected objects of A and B. A mask is the base64 encoding of a byte
@@ -255,7 +338,9 @@ The result of a masked query equals the unmasked result filtered to pairs whose 
 injected `MemoryProvider` for deterministic rejection tests. Upload guards cover
 mesh/edge allocations; BVH guards use OptiX's exact reported output and temporary
 build sizes. Queries check the estimator buffers, hash table and counters, and
-compacted output buffer before allocation. Byte additions/multiplications are checked for overflow.
+compacted output buffer before allocation (`query_masks`, `query_pair_hits` and `query_containment` for restricted,
+pair-hits and containment queries; `containment_data` for a dataset's containment data). Byte
+additions/multiplications are checked for overflow.
 
 Allocation checkpoints record stage, requested bytes, and observed device memory.
 Status reports device name, total/free/reserved bytes. Explicit accounting excludes
@@ -275,8 +360,12 @@ wrong-sized mask), offsets equal to translated copies away from contact (the cub
 sweeps whose counts equal the single queries (with a regrow at one offset kept for the next, masks, and the
 cached estimate), pair hits checked against the files (rays = the objects' edges, each hit's triangle and
 vertices, the crossing on its edge and its triangle's plane, hit count = raw hits, a limit, a pair not found,
-and B's edges crossing A's moved face), a needle through a slab found from the needle's edges only, reloads, failure paths, underestimated queries that
-require hash growth, and zero results.
+and B's edges crossing A's moved face), a needle through a slab found from the needle's edges only,
+containment and intersection (a box inside a closed box found in both orientations, intersection = overlap and
+containment with the flags, an open box skipped and counted, a flush box never inside, masked containees and
+containers, offsets equal to translated copies, an inward-wound container, and a forced regrow for every
+predicate on the cube workload), reloads, failure paths, underestimated queries that require hash growth, and
+zero results.
 
 `pierce_multi_verify small-a small-b large-a large-b small.csv large.csv` checks
 100 alternating full-pair comparisons, independent pair lifetimes, exactly four

@@ -75,11 +75,33 @@ static std::string datasetJson(const pierce::ResidentDataset& d, int version) {
         << ",\"triangleObjectBytes\":" << d.triangleObjectBytes()
         << ",\"edgeEndpointBytes\":" << d.edgeEndpointBytes() << ",\"edgeObjectBytes\":" << d.edgeObjectBytes()
         << ",\"bvhBytes\":" << d.bvhBytes() << ",\"bvhBuildScratchBytes\":" << d.bvhBuildScratchBytes()
-        << ",\"allocatedBytes\":" << d.allocatedBytes() << "}";
+        << ",\"allocatedBytes\":" << d.allocatedBytes();
+    // Built by the first containment or intersection query on the dataset; not part of allocatedBytes.
+    if (version >= 4) {
+        out << ",\"containment\":";
+        if (!d.containment) out << "null";
+        else out << "{\"gpuBytes\":" << d.containment->deviceBytes() << ",\"buildUs\":" << d.containment->buildUs
+                 << ",\"objectsWithTriangles\":" << d.containment->objectsWithTriangles
+                 << ",\"closedObjects\":" << d.containment->closedObjects << '}';
+    }
+    out << '}';
     return out.str();
 }
 static const char* directionName(pierce::TraceDirections d) {
     return d == pierce::TraceDirections::AToB ? "aToB" : d == pierce::TraceDirections::BToA ? "bToA" : "both";
+}
+static const char* predicateName(pierce::Predicate p) {
+    return p == pierce::Predicate::Containment ? "containment" : p == pierce::Predicate::Intersection ? "intersection"
+                                                                                                    : "overlap";
+}
+static std::string containmentStatsJson(const pierce::ContainmentStats& s) {
+    if (!s.tested) return "null";
+    std::ostringstream out;
+    out << "{\"containees\":" << s.containees << ",\"containers\":" << s.containers
+        << ",\"containersSkipped\":" << s.containersSkipped << ",\"inside\":" << s.inside
+        << ",\"ambiguous\":" << s.ambiguous << ",\"reruns\":" << s.reruns << ",\"overflow\":" << s.overflowed
+        << ",\"us\":" << s.us << '}';
+    return out.str();
 }
 static const char* selectionName(pierce::SourceSelection s) {
     return s == pierce::SourceSelection::List ? "list" : s == pierce::SourceSelection::Mask ? "mask" : "all";
@@ -111,12 +133,13 @@ static std::string pairJson(const pierce::ResidentPair& p, int version) {
              << ",\"traceBToA\":" << p.phaseTimings.traceBToAUs
              << ",\"compaction\":" << p.phaseTimings.compactionUs
              << ",\"download\":" << p.phaseTimings.downloadUs;
-    if (p.completedQueries && version >= 4) out << ",\"masks\":" << p.phaseTimings.masksUs;
+    if (p.completedQueries && version >= 4)
+        out << ",\"masks\":" << p.phaseTimings.masksUs << ",\"containment\":" << p.phaseTimings.containmentUs;
     if (p.completedQueries) out << '}';
     if (p.completedQueries && version >= 4) {
         // Per-direction raw hits are only known when one direction was traced: both directions share
         // one set of counters, and splitting them would add work to the plain query.
-        out << ",\"predicate\":\"overlap\",\"directions\":\"" << directionName(p.directions)
+        out << ",\"predicate\":\"" << predicateName(p.predicate) << "\",\"directions\":\"" << directionName(p.directions)
             << "\",\"program\":\"" << (p.extendedProgram ? "extended" : "plain")
             << "\",\"selectedObjects\":[" << p.selectedObjectsA << ',' << p.selectedObjectsB
             << "],\"sourceSelection\":[\"" << selectionName(p.sourceSelectionAToB) << "\",\""
@@ -127,6 +150,16 @@ static std::string pairJson(const pierce::ResidentPair& p, int version) {
         if (p.directions == pierce::TraceDirections::AToB) out << '[' << p.rawHitCount << ",0]";
         else if (p.directions == pierce::TraceDirections::BToA) out << "[0," << p.rawHitCount << ']';
         else out << "null";
+        // Containment and intersection: each tested direction, and the totals the plan names.
+        if (p.predicate != pierce::Predicate::Overlap) {
+            const char* direction = p.predicate == pierce::Predicate::Intersection ? "both"
+                                  : p.containment == pierce::ContainmentDirection::AInB ? "aInB" : "bInA";
+            out << ",\"containment\":{\"direction\":\"" << direction << "\",\"overlapPairCount\":" << p.overlapPairCount
+                << ",\"setupUs\":" << p.containmentSetupUs << ",\"bInA\":" << containmentStatsJson(p.bInA)
+                << ",\"aInB\":" << containmentStatsJson(p.aInB) << '}'
+                << ",\"containmentAmbiguous\":" << p.bInA.ambiguous + p.aInB.ambiguous
+                << ",\"containmentOverflow\":" << p.bInA.overflowed + p.aInB.overflowed;
+        }
     }
     if (p.completedQueries) out << '}';
     out << "}";
@@ -186,17 +219,21 @@ static std::string pairHitsJson(const pierce::PairHitsResult& r) {
     out << "]}";
     return out.str();
 }
-static const char* capabilitiesJson() {
-    return "{\"predicates\":[\"overlap\"],\"directions\":true,\"masks\":true,\"offset\":true,"
-           "\"sweep\":true,\"pairHits\":true,\"flags\":true}";
+// Containment and intersection need runtime_containment.ptx next to the overlap module.
+static std::string capabilitiesJson(bool containment) {
+    return std::string("{\"predicates\":") +
+           (containment ? "[\"overlap\",\"containment\",\"intersection\"]" : "[\"overlap\"]") +
+           ",\"containment\":" + (containment ? "true" : "false") +
+           ",\"directions\":true,\"masks\":true,\"offset\":true,\"sweep\":true,\"pairHits\":true,\"flags\":true}";
 }
+static bool containmentModule = false;  // Set in main: whether runtime_containment.ptx exists
 static std::string statusJson(pierce::QueryRuntime* runtime, long long initializationUs, int version,
                               const pierce::RuntimeResult* query = nullptr, bool includeFlags = false,
                               const pierce::SweepResult* sweep = nullptr,
                               const pierce::PairHitsResult* pairHits = nullptr) {
     std::ostringstream out;
     out << "{\"runtimeInitializationUs\":" << initializationUs;
-    if (version >= 4) out << ",\"protocolVersions\":[3,4],\"capabilities\":" << capabilitiesJson();
+    if (version >= 4) out << ",\"protocolVersions\":[3,4],\"capabilities\":" << capabilitiesJson(containmentModule);
     out << ",\"pairs\":[";
     bool first = true;
     if (runtime) for (const auto& entry : runtime->pairs()) {
@@ -211,7 +248,9 @@ static std::string statusJson(pierce::QueryRuntime* runtime, long long initializ
         << ",\"completedQueries\":" << (runtime ? runtime->queries() : 0)
         << ",\"datasetGpuBytes\":" << (runtime ? runtime->datasetBytes() : 0)
         << ",\"runtimeGpuBytes\":" << (runtime ? runtime->runtimeBytes() : 0)
-        << ",\"temporaryQueryGpuBytes\":0,\"memory\":" << (runtime ? memoryJson(runtime->memory()) : "null")
+        << ",\"temporaryQueryGpuBytes\":0";
+    if (version >= 4) out << ",\"containmentGpuBytes\":" << (runtime ? runtime->containmentBytes() : 0);
+    out << ",\"memory\":" << (runtime ? memoryJson(runtime->memory()) : "null")
         << ",\"hostMemory\":" << hostMemoryJson() << ",\"datasets\":[";
     first = true;
     std::set<const pierce::ResidentDataset*> listed;
@@ -243,10 +282,20 @@ static std::string statusJson(pierce::QueryRuntime* runtime, long long initializ
         }
         out << ']';
         // One flag byte per pair, in resultPairs order. Overlap sets no bits: which side's edges found a
-        // pair comes from single-direction queries, and the containment bits from the other predicates.
+        // pair comes from single-direction queries. Containment and intersection set 4 (A inside B) and
+        // 8 (B inside A) on their inside pairs.
         if (includeFlags) {
             out << ",\"resultFlags\":[";
-            for (size_t i = 0; i < query->pairs.size(); ++i) out << (i ? ",0" : "0");
+            for (size_t i = 0; i < query->pairs.size(); ++i)
+                out << (i ? "," : "") << (query->flags.empty() ? 0 : static_cast<int>(query->flags[i]));
+            out << ']';
+        }
+        // Pairs whose sample points disagree, with the direction tested (4 or 8); not in resultPairs.
+        if (query->predicate != pierce::Predicate::Overlap) {
+            out << ",\"ambiguousPairs\":[";
+            for (size_t i = 0; i < query->ambiguousPairs.size(); ++i)
+                out << (i ? ",[" : "[") << query->ambiguousPairs[i].object_id_mesh1 << ','
+                    << query->ambiguousPairs[i].object_id_mesh2 << ',' << static_cast<int>(query->ambiguousFlags[i]) << ']';
             out << ']';
         }
     }
@@ -372,17 +421,23 @@ static std::vector<float3> parseOffsets(const boost::property_tree::ptree& reque
         throw std::runtime_error("A sweep takes 1 to " + std::to_string(maxSweepOffsets) + " offsets");
     return offsets;
 }
-// Protocol-4 query options this build does not run yet are named, validated, and refused as not_available.
-static void checkVersion4Options(const boost::property_tree::ptree& request) {
+// The predicate and containment direction of a protocol-4 request. Containment and intersection need the
+// containment module (not_available without it) and run in queries only, not in sweeps.
+static void parsePredicate(const boost::property_tree::ptree& request, pierce::QueryOptions& options, bool sweep) {
     const auto predicate = request.get<std::string>("predicate", "overlap");
     if (predicate != "overlap" && predicate != "containment" && predicate != "intersection")
         throw std::runtime_error("predicate must be overlap, containment or intersection");
-    if (auto containment = request.get_optional<std::string>("containment")) {
-        if (*containment != "bInA" && *containment != "aInB")
+    const auto containment = request.get<std::string>("containment", "bInA");
+    if (request.count("containment")) {
+        if (containment != "bInA" && containment != "aInB")
             throw std::runtime_error("containment must be bInA or aInB");
         if (predicate != "containment") throw std::runtime_error("containment applies to the containment predicate");
     }
-    if (predicate != "overlap") throw NotAvailable("The " + predicate + " predicate is not available in this build");
+    if (predicate == "overlap") return;
+    if (!containmentModule) throw NotAvailable("The " + predicate + " predicate needs runtime_containment.ptx, which this build lacks");
+    if (sweep) throw NotAvailable("A sweep runs the overlap predicate only");
+    options.predicate = predicate == "containment" ? pierce::Predicate::Containment : pierce::Predicate::Intersection;
+    options.containment = containment == "aInB" ? pierce::ContainmentDirection::AInB : pierce::ContainmentDirection::BInA;
 }
 // collectPairHits: {objectA, objectB, limit}; limit defaults to 10000 and is at most maxPairHits.
 constexpr unsigned int maxPairHits = 1000000;
@@ -416,6 +471,7 @@ int main(int argc, char** argv) {
         else if (arg == "--no-share") shareDatasets = false;
         else { std::cerr << "Usage: pierce_worker [--ptx file] [--profile-memory] [--no-share]\n"; return 1; }
     }
+    containmentModule = pathExists(pierce::QueryRuntime::containmentModulePath(ptx));
     std::ostream protocol(std::cout.rdbuf());
     std::cout.rdbuf(std::cerr.rdbuf());
     std::unique_ptr<pierce::QueryRuntime> runtime;
@@ -467,7 +523,7 @@ int main(int argc, char** argv) {
                 const auto handle = request.get<std::string>("pairHandle");
                 std::optional<pierce::ObjectMask> maskA, maskB;
                 if (version >= 4) {
-                    checkVersion4Options(request);
+                    parsePredicate(request, options, false);
                     includeFlags = request.get<bool>("includeFlags", false);
                     const auto& resident = runtime->pair(handle);
                     maskA = parseMask(request, "maskA", *resident.a);
@@ -479,6 +535,8 @@ int main(int argc, char** argv) {
                 std::optional<pierce::PairHitsRequest> hitsRequest;
                 if (version >= 4 && request.count("collectPairHits")) {
                     if (maskA || maskB) throw std::runtime_error("collectPairHits selects its own objects; send no masks");
+                    if (options.predicate != pierce::Predicate::Overlap)
+                        throw std::runtime_error("collectPairHits runs the overlap predicate only");
                     hitsRequest = parsePairHits(request);
                     options.pairHits = &*hitsRequest;
                 }
@@ -488,8 +546,8 @@ int main(int argc, char** argv) {
             } else if (command == "sweep") {
                 if (version < 4) throw std::runtime_error("Unknown command");
                 if (!runtime) throw std::runtime_error("Load a pair before sweeping");
-                checkVersion4Options(request);
                 pierce::QueryOptions options;
+                parsePredicate(request, options, true);
                 options.directions = parseDirections(request);
                 options.collectAllHits = request.get<bool>("collectAllHits", false);
                 options.expectedPairs = request.get<long long>("expectedPairCount", 0);

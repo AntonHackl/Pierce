@@ -3,6 +3,8 @@
 #include "../optix/OptixAccelerationStructure.h"
 #include "../geometry/PrecomputedEdgeData.h"
 #include "../raytracing/MeshOverlapEdgesLauncher.h"
+#include "../raytracing/RuntimeContainmentLauncher.h"
+#include "ContainmentData.h"
 #include "MemoryBudget.h"
 #include <filesystem>
 #include <memory>
@@ -35,6 +37,8 @@ struct ResidentDataset {
     // a restricted query selects them there. Not GPU memory, so not part of allocatedBytes().
     int objectCount = 0;
     std::vector<int> objectEdgeCounts;
+    // Built by the first containment or intersection query that uses the dataset; not part of allocatedBytes().
+    std::unique_ptr<ContainmentData> containment;
     ResidentDataset(OptixContext& context, DatasetVersion version, MemoryBudget& budget, bool retainHostGeometry);
     ~ResidentDataset();
     // Exact byte sizes passed to cudaMalloc for each resident buffer.
@@ -57,6 +61,25 @@ enum class TraceDirections { Both, AToB, BToA };
 enum class SourceSelection { All, List, Mask };
 // Selects objects of one dataset: bit o of word o/32 selects object o. It has (objectCount + 31) / 32 words.
 using ObjectMask = std::vector<std::uint32_t>;
+// What a query returns. Overlap: pairs whose surfaces cross (the join). Containment: pairs where one object lies
+// inside the other without crossing it (in one direction). Intersection: both, in both directions.
+enum class Predicate { Overlap, Containment, Intersection };
+// Which side contains: B's objects inside A's (A are the containers) or A's inside B's.
+enum class ContainmentDirection { BInA, AInB };
+// Flag bits of a containment or intersection result's pairs (resultFlags).
+constexpr unsigned char flagAInsideB = 4, flagBInsideA = 8;
+// One tested containment direction of a query.
+struct ContainmentStats {
+    bool tested = false;
+    // Selected containees with triangles (three rays each), selected containers that are closed and consistently
+    // wound, and selected objects with triangles that are not (they never contain and are skipped).
+    Bytes containees = 0, containers = 0, containersSkipped = 0;
+    // Pairs that are not overlap pairs: inside (all three sample points inside), and ambiguous (the points
+    // disagree; not in the result). Containees rerun with 512 slots, and those that overflowed even then (their
+    // pairs are missing).
+    Bytes inside = 0, ambiguous = 0, reruns = 0, overflowed = 0;
+    long long us = 0;
+};
 // A pair-hits query: the join restricted to one object of A and one of B, recording every hit between them.
 struct PairHitsRequest {
     int objectA = 0, objectB = 0;
@@ -88,12 +111,19 @@ struct QueryOptions {
     // Record the hits between two objects. Selects just those objects (do not pass masks with it), runs the
     // extended program with collectAllHits, and returns the hits and both objects' edges in the result.
     const PairHitsRequest* pairHits = nullptr;
+    // Containment and intersection trace both overlap directions (directions must be Both) and then test
+    // containment in the successful attempt, against that attempt's overlap table. The masks select containers
+    // and containees; the offset moves A's sample points by +offset (B's by -offset). No pair hits.
+    Predicate predicate = Predicate::Overlap;
+    ContainmentDirection containment = ContainmentDirection::BInA;
 };
 
 struct QueryPhaseTimings {
     long long estimationUs = 0, traceUs = 0, compactionUs = 0, downloadUs = 0;
     // Restricted queries only: uploading the masks and selecting the source edges (0 otherwise).
     long long masksUs = 0;
+    // Containment and intersection only: the containment launches, in the successful attempt (0 otherwise).
+    long long containmentUs = 0;
     // The two launches within traceUs: edges of A against B's triangles, then edges of B against A's.
     long long traceAToBUs = 0, traceBToAUs = 0;
 };
@@ -118,6 +148,20 @@ struct RuntimeResult {
     float3 offset = make_float3(0.0f, 0.0f, 0.0f);
     // Pair-hits queries only; gathered after queryExecutionUs stopped.
     std::optional<PairHitsResult> pairHits;
+    Predicate predicate = Predicate::Overlap;
+    ContainmentDirection containment = ContainmentDirection::BInA;  // Containment queries only
+    // Containment and intersection only: the overlap pairs the query found (in the result for intersection, not
+    // for containment), each direction's test, and per result pair its flags (0 for an overlap pair, else
+    // flagAInsideB and/or flagBInsideA). Empty flags for an overlap query: every pair is 0.
+    Bytes overlapPairCount = 0;
+    ContainmentStats bInA, aInB;
+    std::vector<unsigned char> flags;
+    // The ambiguous pairs and the direction each was tested in (flagAInsideB or flagBInsideA).
+    std::vector<MeshQueryResult> ambiguousPairs;
+    std::vector<unsigned char> ambiguousFlags;
+    // Building the containment module and the datasets' containment data before the query's timer started
+    // (0 when both were ready).
+    long long containmentSetupUs = 0;
 };
 // One offset of a sweep: the pair count the join finds with A moved by `offset`, and what it cost.
 struct SweepPoint {
@@ -157,28 +201,48 @@ struct ResidentPair {
     bool extendedProgram = false;
     SourceSelection sourceSelectionAToB = SourceSelection::All, sourceSelectionBToA = SourceSelection::All;
     float3 offset = make_float3(0.0f, 0.0f, 0.0f);
+    Predicate predicate = Predicate::Overlap;
+    ContainmentDirection containment = ContainmentDirection::BInA;
+    Bytes overlapPairCount = 0;
+    ContainmentStats bInA, aInB;
+    long long containmentSetupUs = 0;
     // The grid estimate for sweeps, from the pair's first sweep. Plain queries compute their own every time.
     std::optional<long long> sweepEstimate;
     size_t allocatedBytes() const { return a == b ? a->allocatedBytes() : checkedAdd(a->allocatedBytes(), b->allocatedBytes()); }
 };
+struct Restriction;  // A query's masks and edge selection on the device (QueryRuntime.cpp)
 // All operations run on one owning thread. Declaration order destroys resident
 // pairs before the shared pipeline/context. Pair objects stay at stable addresses.
 class QueryRuntime {
     OptixContext context_;
     MeshOverlapEdgesLauncher launcher_;
+    // The containment pipeline, built by the first containment or intersection query.
+    const std::string containmentPtx_;
+    std::unique_ptr<RuntimeContainmentLauncher> containmentLauncher_;
     MemoryBudget budget_;
     std::map<std::string, std::unique_ptr<ResidentPair>> pairs_;
     const bool retainHostGeometry_;
     const bool shareDatasets_;
     std::shared_ptr<ResidentDataset> loadDataset(DatasetVersion version);
+    // Builds what a containment query needs that is missing (the pipeline, both datasets' containment data);
+    // returns the microseconds it took.
+    long long prepareContainment(ResidentPair& resident);
+    // Tests one direction against the successful attempt's overlap table; appends to the result.
+    void testContainment(ResidentPair& resident, ContainmentDirection direction, const Restriction& restriction,
+                         const float3& offset, const unsigned long long* overlapTable, Bytes overlapSlots,
+                         RuntimeResult& result, std::vector<MeshQueryResult>& inside, std::vector<unsigned char>& insideFlags);
     const std::string identity_ = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     Bytes generation_ = 0, reads_ = 0, uploads_ = 0, builds_ = 0, queries_ = 0;
 public:
     // With shareDatasets off, every pair loads its own copy of each file (memory profiling only).
     explicit QueryRuntime(const std::string& ptx, MemoryProvider provider = {}, bool retainHostGeometry = false,
                           bool shareDatasets = true)
-        : launcher_(context_, ptx, true), budget_(std::move(provider)), retainHostGeometry_(retainHostGeometry),
-          shareDatasets_(shareDatasets) {}
+        : launcher_(context_, ptx, true), containmentPtx_(containmentModulePath(ptx)), budget_(std::move(provider)),
+          retainHostGeometry_(retainHostGeometry), shareDatasets_(shareDatasets) {}
+    // runtime_containment.ptx next to the overlap module.
+    static std::string containmentModulePath(const std::string& overlapPtx);
+    // Whether this build has the containment module (checked on disk; the pipeline is built on first use).
+    bool containmentAvailable() const;
     void setObservingMemory(bool observing) { budget_.setObserving(observing); }
     const ResidentPair& loadPair(const std::string& key, const std::string& a, const std::string& b);
     void unloadPair(const std::string& handle);
@@ -198,7 +262,11 @@ public:
     const ResidentPair& pair(const std::string& handle) const;
     const auto& pairs() const { return pairs_; }
     size_t datasetBytes() const;
-    size_t runtimeBytes() const { return launcher_.allocatedBytes(); }
+    size_t runtimeBytes() const {
+        return launcher_.allocatedBytes() + (containmentLauncher_ ? containmentLauncher_->allocatedBytes() : 0);
+    }
+    // The resident datasets' containment data (not part of datasetBytes()).
+    size_t containmentBytes() const;
     MemorySnapshot memory() const { return budget_.snapshot(); }
     const auto& checkpoints() const { return budget_.checkpoints(); }
     Bytes reads() const { return reads_; }

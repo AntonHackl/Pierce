@@ -5,9 +5,13 @@
 #include "../cuda/mesh_overlap_masks.h"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <numeric>
 #include <set>
 #include <stdexcept>
+#include <tuple>
+#include <type_traits>
+#include <utility>
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -149,6 +153,23 @@ size_t QueryRuntime::datasetBytes() const {
     }
     return bytes;
 }
+std::string QueryRuntime::containmentModulePath(const std::string& overlapPtx) {
+    if (overlapPtx.empty()) return "runtime_containment.ptx";
+    return (std::filesystem::path(overlapPtx).parent_path() / "runtime_containment.ptx").string();
+}
+bool QueryRuntime::containmentAvailable() const {
+    std::error_code error;
+    return std::filesystem::is_regular_file(containmentPtx_, error);
+}
+size_t QueryRuntime::containmentBytes() const {
+    size_t bytes = 0;
+    std::set<const ResidentDataset*> counted;
+    for (const auto& entry : pairs_)
+        for (const auto* dataset : {entry.second->a.get(), entry.second->b.get()})
+            if (dataset->containment && counted.insert(dataset).second)
+                bytes = checkedAdd(bytes, dataset->containment->deviceBytes());
+    return bytes;
+}
 // Which objects of one side a query selects. A mask that selects every object is the same as no mask.
 struct Selection {
     const ObjectMask* mask = nullptr;  // null: every object
@@ -248,6 +269,155 @@ static Restriction restrictLaunch(const ResidentPair& resident, const QueryOptio
     return r;
 }
 
+long long QueryRuntime::prepareContainment(ResidentPair& resident) {
+    const auto start = Clock::now();
+    if (!containmentLauncher_) {
+        if (!containmentAvailable()) throw std::runtime_error("This build has no containment module: " + containmentPtx_);
+        containmentLauncher_ = std::make_unique<RuntimeContainmentLauncher>(context_, containmentPtx_);
+    }
+    // Both datasets: either side can contain (intersection tests both directions), and one build serves both roles.
+    for (auto* dataset : {resident.a.get(), resident.b.get()}) {
+        if (dataset->containment) continue;
+        if (dataset->uploader.getNumIndices() != dataset->uploader.getNumTrianglesToObject())
+            throw std::runtime_error("Containment data: triangle and object counts differ");
+        dataset->containment = buildContainmentData(dataset->uploader.getVertices(), dataset->uploader.getNumVertices(),
+                                                    dataset->uploader.getIndices(),
+                                                    dataset->uploader.getTriangleToObject(),
+                                                    dataset->uploader.getNumIndices(), dataset->objectCount, budget_);
+    }
+    return elapsed(start);
+}
+
+// One skewed direction for every containment ray: not parallel to the axis-aligned faces and edges of BIM models.
+static float3 containmentDirection() {
+    const double x = 0.4163, y = 0.5419, z = 0.7302, length = std::sqrt(x * x + y * y + z * z);
+    return make_float3(static_cast<float>(x / length), static_cast<float>(y / length), static_cast<float>(z / length));
+}
+
+void QueryRuntime::testContainment(ResidentPair& resident, ContainmentDirection direction,
+                                   const Restriction& restriction, const float3& offset,
+                                   const unsigned long long* overlapTable, Bytes overlapSlots, RuntimeResult& result,
+                                   std::vector<MeshQueryResult>& inside, std::vector<unsigned char>& insideFlags) {
+    const auto start = Clock::now();
+    const bool bInA = direction == ContainmentDirection::BInA;
+    const ResidentDataset& containers = bInA ? *resident.a : *resident.b;
+    const ResidentDataset& containees = bInA ? *resident.b : *resident.a;
+    const Selection& containerSide = bInA ? restriction.a : restriction.b;
+    const Selection& containeeSide = bInA ? restriction.b : restriction.a;
+    auto& stats = bInA ? result.bInA : result.aInB;
+    stats.tested = true;
+    const unsigned char flag = bInA ? flagBInsideA : flagAInsideB;
+    const ContainmentData& containerData = *containers.containment;
+    const ContainmentData& containeeData = *containees.containment;
+    auto selected = [](const Selection& s, int o) { return !s.mask || (((*s.mask)[o >> 5] >> (o & 31)) & 1u); };
+    for (int o = 0; o < containers.objectCount; ++o) {
+        if (!selected(containerSide, o) || !containerData.hasTriangles[o]) continue;
+        if (containerData.closed[o]) ++stats.containers;
+        else ++stats.containersSkipped;
+    }
+    std::vector<int> list;
+    for (int o = 0; o < containees.objectCount; ++o)
+        if (selected(containeeSide, o) && containeeData.hasTriangles[o]) list.push_back(o);
+    stats.containees = list.size();
+    if (list.empty() || !stats.containers) {
+        stats.us = elapsed(start);
+        return;
+    }
+
+    RuntimeContainmentLaunchParams p{};
+    p.containers = containers.index.getHandle();
+    p.triangle_to_object = containers.uploader.getTriangleToObject();
+    p.closed = containerData.d_closed;
+    p.boxes = containerData.d_boxes;
+    p.container_mask = bInA ? restriction.maskA.get() : restriction.maskB.get();
+    p.samples = containeeData.d_samples;
+    // A moves by +offset relative to B: in A's frame B's points move by -offset, in B's frame A's by +offset.
+    p.sample_offset = bInA ? make_float3(-offset.x, -offset.y, -offset.z) : offset;
+    p.direction = containmentDirection();
+    p.same_dataset = resident.a == resident.b;
+    p.overlap_table = overlapTable;
+    p.overlap_table_size = overlapSlots;
+    p.containee_is_a = bInA ? 0 : 1;
+
+    // Launches over batches of containees. Every slot has room in the output, so nothing written is lost.
+    auto run = [&](const std::vector<int>& containeeList, unsigned int capacity, std::vector<int>* reruns) {
+        const size_t batch = std::min<size_t>(capacity == containmentSlots ? 16384 : 2048, containeeList.size());
+        const Bytes slotCount = checkedMultiply(batch, capacity);
+        const Bytes bytes = checkedAdd(checkedAdd(checkedMultiply(slotCount, sizeof(ContainmentSlot)),
+                                                  checkedMultiply(slotCount, sizeof(MeshQueryResult) + 1)),
+                                       checkedAdd(checkedMultiply(batch, 3 * sizeof(unsigned int)),
+                                                  containmentCounters * sizeof(unsigned int)));
+        budget_.check(bytes, "query_containment");
+        auto allocate = [](Bytes size, auto& own) {
+            using T = typename std::remove_reference_t<decltype(own)>::element_type;
+            T* device = nullptr;
+            CUDA_CHECK(cudaMalloc(&device, std::max<Bytes>(size, 1)));
+            own.reset(device);
+            return device;
+        };
+        std::unique_ptr<ContainmentSlot, DeviceRelease> slots;
+        std::unique_ptr<unsigned int, DeviceRelease> counts, counters;
+        std::unique_ptr<MeshQueryResult, DeviceRelease> pairs;
+        std::unique_ptr<unsigned char, DeviceRelease> kinds;
+        std::unique_ptr<int, DeviceRelease> containeeIds, rerunIds;
+        p.slots = allocate(slotCount * sizeof(ContainmentSlot), slots);
+        p.slot_counts = allocate(batch * sizeof(unsigned int), counts);
+        p.pairs = allocate(slotCount * sizeof(MeshQueryResult), pairs);
+        p.kinds = allocate(slotCount, kinds);
+        p.counters = allocate(containmentCounters * sizeof(unsigned int), counters);
+        int* ids = allocate(batch * sizeof(int), containeeIds);
+        int* rerunList = allocate(batch * sizeof(int), rerunIds);
+        budget_.observe("query_containment_allocated");
+        p.containees = ids;
+        p.slot_capacity = capacity;
+        p.reruns = reruns ? rerunList : nullptr;
+        std::vector<MeshQueryResult> written;
+        std::vector<unsigned char> writtenKinds;
+        for (size_t first = 0; first < containeeList.size(); first += batch) {
+            const size_t count = std::min(batch, containeeList.size() - first);
+            CUDA_CHECK(cudaMemcpy(ids, containeeList.data() + first, count * sizeof(int), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemset(p.counters, 0, containmentCounters * sizeof(unsigned int)));
+            p.containee_count = static_cast<unsigned int>(count);
+            containmentLauncher_->launch(p);
+            unsigned int counter[containmentCounters] = {};
+            CUDA_CHECK(cudaMemcpy(counter, p.counters, sizeof(counter), cudaMemcpyDeviceToHost));
+            const unsigned int n = counter[containmentWritten];
+            written.resize(n);
+            writtenKinds.resize(n);
+            if (n) {
+                CUDA_CHECK(cudaMemcpy(written.data(), p.pairs, n * sizeof(MeshQueryResult), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(writtenKinds.data(), p.kinds, n, cudaMemcpyDeviceToHost));
+            }
+            for (unsigned int i = 0; i < n; ++i) {
+                if (writtenKinds[i] == containmentInside) {
+                    inside.push_back(written[i]);
+                    insideFlags.push_back(flag);
+                    ++stats.inside;
+                } else {
+                    result.ambiguousPairs.push_back(written[i]);
+                    result.ambiguousFlags.push_back(flag);
+                    ++stats.ambiguous;
+                }
+            }
+            if (reruns && counter[containmentReruns]) {
+                const size_t before = reruns->size();
+                reruns->resize(before + counter[containmentReruns]);
+                CUDA_CHECK(cudaMemcpy(reruns->data() + before, rerunList, counter[containmentReruns] * sizeof(int),
+                                      cudaMemcpyDeviceToHost));
+            }
+            stats.overflowed += counter[containmentOverflowed];
+        }
+    };
+    std::vector<int> reruns;
+    run(list, containmentSlots, &reruns);
+    stats.reruns = reruns.size();
+    if (!reruns.empty()) {
+        std::sort(reruns.begin(), reruns.end());
+        run(reruns, containmentRerunSlots, nullptr);
+    }
+    stats.us = elapsed(start);
+}
+
 RuntimeResult QueryRuntime::queryPair(const std::string& handle, bool collectAllHits, long long expectedPairs,
                                       TraceDirections directions) {
     QueryOptions options;
@@ -264,6 +434,15 @@ RuntimeResult QueryRuntime::queryPair(const std::string& handle, const QueryOpti
     pair(handle);
     auto& resident = *pairs_.at(handle);
     budget_.begin();
+    // Containment and intersection: build what is missing before the timer starts (reported apart).
+    const bool containmentQuery = options.predicate != Predicate::Overlap;
+    long long containmentSetupUs = 0;
+    if (containmentQuery) {
+        if (options.pairHits) throw std::runtime_error("Pair hits run the overlap predicate only");
+        if (directions != TraceDirections::Both)
+            throw std::runtime_error("Containment and intersection trace both directions; send no directions");
+        containmentSetupUs = prepareContainment(resident);
+    }
     CUDA_CHECK(cudaDeviceSynchronize());
     const auto start = Clock::now();
     auto p1 = parameters(*resident.a, *resident.b, 0), p2 = parameters(*resident.b, *resident.a, 1);
@@ -380,6 +559,22 @@ RuntimeResult QueryRuntime::queryPair(const std::string& handle, const QueryOpti
             continue;
         }
 
+        // Containment runs in the successful attempt, while its overlap table (freed per attempt) still exists.
+        std::vector<MeshQueryResult> inside;
+        std::vector<unsigned char> insideFlags;
+        if (containmentQuery) {
+            const auto containmentStart = Clock::now();
+            const bool both = options.predicate == Predicate::Intersection;
+            const float3 offset = moved ? options.offset : make_float3(0.0f, 0.0f, 0.0f);
+            if (both || options.containment == ContainmentDirection::BInA)
+                testContainment(resident, ContainmentDirection::BInA, restriction, offset, table, slots, result, inside,
+                                insideFlags);
+            if (both || options.containment == ContainmentDirection::AInB)
+                testContainment(resident, ContainmentDirection::AInB, restriction, offset, table, slots, result, inside,
+                                insideFlags);
+            result.phaseTimings.containmentUs = elapsed(containmentStart);
+        }
+
         // One output slot per hash slot guarantees space for every inserted pair.
         result.resultBufferBytes = checkedMultiply(slots, sizeof(MeshQueryResult));
         budget_.check(checkedAdd(result.resultBufferBytes, sizeof(int)), "query_compaction");
@@ -392,19 +587,56 @@ RuntimeResult QueryRuntime::queryPair(const std::string& handle, const QueryOpti
         result.phaseTimings.compactionUs = elapsed(compactStart);
 
         const auto downloadStart = Clock::now();
-        result.pairs.resize(count);
-        if (count) CUDA_CHECK(cudaMemcpy(result.pairs.data(), output,
+        // A containment query returns only its inside pairs: the overlap pairs are counted, not downloaded.
+        const bool overlapPairs = options.predicate != Predicate::Containment;
+        result.pairs.resize(overlapPairs ? count : 0);
+        if (count && overlapPairs) CUDA_CHECK(cudaMemcpy(result.pairs.data(), output,
             result.pairs.size() * sizeof(MeshQueryResult), cudaMemcpyDeviceToHost));
         std::vector<unsigned int> rawHits(overlapRawHitShards);
         CUDA_CHECK(cudaMemcpy(rawHits.data(), stats + 1, statsBytes - sizeof(unsigned int), cudaMemcpyDeviceToHost));
         result.rawHitCount = std::accumulate(rawHits.begin(), rawHits.end(), Bytes{0});
         result.phaseTimings.downloadUs = elapsed(downloadStart);
+        if (containmentQuery) {
+            // Overlap pairs (flag 0) first, then the inside pairs in (A, B) order; a pair inside in both directions
+            // (coincident objects) appears once with both flags.
+            result.overlapPairCount = static_cast<Bytes>(count);
+            result.flags.assign(result.pairs.size(), 0);
+            std::vector<size_t> order(inside.size());
+            std::iota(order.begin(), order.end(), size_t{0});
+            auto key = [&](size_t i) { return std::make_pair(inside[i].object_id_mesh1, inside[i].object_id_mesh2); };
+            std::sort(order.begin(), order.end(), [&](size_t x, size_t y) { return key(x) < key(y); });
+            const size_t overlapCount = result.pairs.size();
+            for (const size_t i : order) {
+                if (result.pairs.size() > overlapCount && key(i) == std::make_pair(result.pairs.back().object_id_mesh1,
+                                                                                    result.pairs.back().object_id_mesh2)) {
+                    result.flags.back() |= insideFlags[i];
+                    continue;
+                }
+                result.pairs.push_back(inside[i]);
+                result.flags.push_back(insideFlags[i]);
+            }
+            std::vector<size_t> ambiguous(result.ambiguousPairs.size());
+            std::iota(ambiguous.begin(), ambiguous.end(), size_t{0});
+            auto ambiguousKey = [&](size_t i) {
+                const auto& pair = result.ambiguousPairs[i];
+                return std::make_tuple(pair.object_id_mesh1, pair.object_id_mesh2, result.ambiguousFlags[i]);
+            };
+            std::sort(ambiguous.begin(), ambiguous.end(), [&](size_t x, size_t y) { return ambiguousKey(x) < ambiguousKey(y); });
+            std::vector<MeshQueryResult> sortedPairs;
+            std::vector<unsigned char> sortedFlags;
+            for (const size_t i : ambiguous) {
+                sortedPairs.push_back(result.ambiguousPairs[i]);
+                sortedFlags.push_back(result.ambiguousFlags[i]);
+            }
+            result.ambiguousPairs = std::move(sortedPairs);
+            result.ambiguousFlags = std::move(sortedFlags);
+        }
         break;
     }
 
     result.benchmarkPhaseSumUs = result.phaseTimings.estimationUs + result.phaseTimings.traceUs
                                + result.phaseTimings.compactionUs + result.phaseTimings.downloadUs
-                               + result.phaseTimings.masksUs;
+                               + result.phaseTimings.masksUs + result.phaseTimings.containmentUs;
     CUDA_CHECK(cudaDeviceSynchronize());
     result.queryExecutionUs = elapsed(start);
     ++queries_; ++resident.completedQueries;
@@ -420,6 +652,12 @@ RuntimeResult QueryRuntime::queryPair(const std::string& handle, const QueryOpti
     resident.statsBytes = result.statsBytes;
     resident.hashAttempts = result.hashAttempts;
     resident.sizedPairCount = result.sizedPairCount;
+    result.predicate = resident.predicate = options.predicate;
+    result.containment = resident.containment = options.containment;
+    resident.overlapPairCount = result.overlapPairCount;
+    resident.bInA = result.bInA;
+    resident.aInB = result.aInB;
+    result.containmentSetupUs = resident.containmentSetupUs = containmentSetupUs;
     // Recorded after the timer stopped: descriptive only.
     result.directions = resident.directions = directions;
     // Edges that trace a ray: with a bitmask the launch covers every edge, but only the selected ones trace.
