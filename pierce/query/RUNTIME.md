@@ -92,14 +92,14 @@ version-4-only field (`predicate`, `containment`, `offset`, `maskA`, `maskB`, `i
 | --- | --- | --- |
 | `predicate` | `overlap` (default), `containment`, `intersection` | The join predicate |
 | `containment` | `bInA`, `aInB` | Which side must lie inside the other (containment only) |
-| `offset` | `[dx, dy, dz]` | Moves B relative to A before the join, without rebuilding anything |
+| `offset` | `[dx, dy, dz]` | Moves A by this vector relative to B before the join, without rebuilding anything |
 | `maskA`, `maskB` | base64 bitset | Restricts the join to the selected objects of A or B |
 | `includeFlags` | boolean | With `includePairs`, adds `resultFlags` |
 | `collectPairHits` | `{objectA, objectB, limit}` | Returns the edge rays and hits of one pair |
 
 A field the protocol names but this build cannot run yet fails with `code: "not_available"` (the request is
 validated first). `status.capabilities` lists what this build runs:
-`{"predicates": ["overlap"], "directions": true, "masks": true, "offset": false, "sweep": false,
+`{"predicates": ["overlap"], "directions": true, "masks": true, "offset": true, "sweep": false,
 "pairHits": false, "flags": true}`. `predicates` containing `containment` is the containment capability.
 `status.protocolVersions` is `[3, 4]`. Both appear in version-4 replies only.
 
@@ -117,6 +117,7 @@ In version-4 replies, a pair's non-null `lastResult` also has:
 | `program` | `plain` (the unrestricted program) or `extended` (a restricted query, see Masks) |
 | `selectedObjects` | `[a, b]`: objects selected on each side (the dataset's object count without a mask) |
 | `sourceSelection` | `[aToB, bToA]`: `all`, `list` or `mask`, how each direction picked its source edges (see Masks) |
+| `offset` | `[dx, dy, dz]`: the move the query applied, as float32 values written to read back exactly, `[0, 0, 0]` without one |
 | `activeEdges` | `[a, b]`: edges that traced a ray from A (against B) and from B (against A); 0 for a direction not traced |
 | `rawHitsByDirection` | `[a, b]` raw hits per direction, when a single direction was traced; `null` for `both` |
 
@@ -127,6 +128,24 @@ splitting them would add work to the plain query. The per-direction counts come 
 queries.
 
 The version-4 command `sweep` (one request, many offsets) is named but not available in this build.
+
+### Offset
+
+`offset: [dx, dy, dz]` answers the join as if A were translated by that vector (B stays). Nothing is rebuilt
+or uploaded: A's edge rays start at their stored endpoints plus the offset and are traced against B's BVH, and
+B's edge rays start at their endpoints minus the offset against A's BVH. The addition is float32, on the
+device. To move B by v instead, send `-v`. The grid estimate (`estimatedPairCount`) ignores the move; for a
+moved query, size the table yourself (`expectedPairCount`) or accept regrows (`hashAttempts`). In the extended
+program an attempt that overflows the table stops inserting, so a regrow costs about one more trace; the plain
+program keeps probing until its launch ends.
+
+A query with a nonzero offset runs the extended program (see Masks) in both directions; `[0, 0, 0]` is no move
+and runs the plain program. Offsets combine with masks and `directions`.
+
+The result equals the plain query on a copy of A translated by the offset, except for pairs whose surfaces lie
+within float32 rounding of contact: the moved rays and a translated copy round differently (A's edges match a
+translated copy bit for bit, B's edges against unmoved A do not). `pierce_runtime_verify` checks this equality
+away from contact.
 
 ### Masks
 
@@ -144,16 +163,16 @@ The result of a masked query equals the unmasked result filtered to pairs whose 
   At load the worker counts each object's edges (the object -> edges index, kept on the host, not GPU memory);
   `activeEdges` sums those counts over the selection. A selection with fewer than half of its side's edges is
   compacted on the device into a list of edge indices in their stored, spatial order, and the launch covers
-  only those (`sourceSelection: "list"`); this costs one pass over that side's edges (about 1–2.5 ms on the
-  10–23 million edges of a services discipline, RTX 5070 Laptop) plus a temporary list. A denser selection
+  only those (`sourceSelection: "list"`); this costs one pass over that side's edges (about 1â€“2.5 ms on the
+  10â€“23 million edges of a services discipline, RTX 5070 Laptop) plus a temporary list. A denser selection
   launches every edge and returns before tracing on unselected ones (`"mask"`), which costs no list.
 - **Target masks only filter hits.** A hit on an unselected target object is ignored without being inserted
   or counted in `rawHitCount`, but traversal has already visited those triangles: a target mask does not prune
   the BVH, and a query restricted on its target side is not proportionally faster.
-- A mask that selects every object of its side counts as no mask. With no restricting mask, the query runs the
-  plain program, exactly as an unmasked query. With one, both directions run the extended program, a second
-  OptiX pipeline built from the same module whose raygen reads the edge list or source mask and whose any-hit
-  checks the target mask; the plain program's code is unchanged. The masks phase (`phaseTimingsUs.masks`,
+- A mask that selects every object of its side counts as no mask. With no restricting mask (and no offset), the
+  query runs the plain program, exactly as an unmasked query. With one, both directions run the extended
+  program, a second OptiX pipeline built from the same module whose raygen reads the edge list or source mask
+  and applies the offset, and whose any-hit checks the target mask; the plain program's code is unchanged. The masks phase (`phaseTimingsUs.masks`,
   inside `queryExecutionUs` and `benchmarkPhaseSumUs`) covers counting the selection, uploading the masks and
   compacting edge lists.
 - A direction with no selected source edge, or no selected target object, cannot find a pair and is not traced
@@ -184,7 +203,10 @@ CUDA allocation errors retain the existing fatal-process behavior.
 cube workload, 100 full-pair comparisons, single-direction runs whose union equals the full result, masked
 queries equal to the filtered full result (source and target masks alone and together, single directions,
 a forced regrow, list and bitmask source selection, a full mask running the plain program, an empty mask, a
-wrong-sized mask), reloads, failure paths, underestimated queries that require hash growth, and zero results.
+wrong-sized mask), offsets equal to translated copies away from contact (the cube workload moved back from a
+10 km shift; two boxes moved into overlap, short of it and past it, both directions together and apart), a
+needle through a slab found from the needle's edges only, reloads, failure paths, underestimated queries that
+require hash growth, and zero results.
 
 `pierce_multi_verify small-a small-b large-a large-b small.csv large.csv` checks
 100 alternating full-pair comparisons, independent pair lifetimes, exactly four

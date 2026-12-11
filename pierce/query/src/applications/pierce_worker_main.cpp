@@ -2,7 +2,9 @@
 #include "../ptx_utils.h"
 #include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/json_parser.hpp>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -81,6 +83,12 @@ static const char* directionName(pierce::TraceDirections d) {
 static const char* selectionName(pierce::SourceSelection s) {
     return s == pierce::SourceSelection::List ? "list" : s == pierce::SourceSelection::Mask ? "mask" : "all";
 }
+// Shortest text that reads back as exactly this float (the value the query used).
+static std::string floatJson(float value) {
+    char text[32];
+    return std::string(text, std::to_chars(text, text + sizeof text, value).ptr);
+}
+
 static std::string pairJson(const pierce::ResidentPair& p, int version) {
     std::ostringstream out;
     out << "{\"key\":" << quote(p.key) << ",\"pairHandle\":" << quote(p.handle)
@@ -112,7 +120,9 @@ static std::string pairJson(const pierce::ResidentPair& p, int version) {
             << "\",\"selectedObjects\":[" << p.selectedObjectsA << ',' << p.selectedObjectsB
             << "],\"sourceSelection\":[\"" << selectionName(p.sourceSelectionAToB) << "\",\""
             << selectionName(p.sourceSelectionBToA)
-            << "\"],\"activeEdges\":[" << p.activeEdgesAToB << ',' << p.activeEdgesBToA << "],\"rawHitsByDirection\":";
+            << "\"],\"offset\":[" << floatJson(p.offset.x) << ',' << floatJson(p.offset.y) << ','
+            << floatJson(p.offset.z)
+            << "],\"activeEdges\":[" << p.activeEdgesAToB << ',' << p.activeEdgesBToA << "],\"rawHitsByDirection\":";
         if (p.directions == pierce::TraceDirections::AToB) out << '[' << p.rawHitCount << ",0]";
         else if (p.directions == pierce::TraceDirections::BToA) out << "[0," << p.rawHitCount << ']';
         else out << "null";
@@ -123,7 +133,7 @@ static std::string pairJson(const pierce::ResidentPair& p, int version) {
 }
 // What this build runs under protocol 4. A request for anything else fails with code not_available.
 static const char* capabilitiesJson() {
-    return "{\"predicates\":[\"overlap\"],\"directions\":true,\"masks\":true,\"offset\":false,"
+    return "{\"predicates\":[\"overlap\"],\"directions\":true,\"masks\":true,\"offset\":true,"
            "\"sweep\":false,\"pairHits\":false,\"flags\":true}";
 }
 static std::string statusJson(pierce::QueryRuntime* runtime, long long initializationUs, int version,
@@ -272,6 +282,22 @@ static std::optional<pierce::ObjectMask> parseMask(const boost::property_tree::p
         if (bytes[object >> 3] >> (object & 7) & 1) mask[object >> 5] |= 1u << (object & 31);
     return mask;
 }
+// offset: [dx, dy, dz], three finite numbers, applied in float32.
+static float3 parseOffset(const boost::property_tree::ptree& request) {
+    const auto node = request.get_child_optional("offset");
+    if (!node) return make_float3(0.0f, 0.0f, 0.0f);
+    std::vector<float> values;
+    for (const auto& item : *node) {
+        if (!item.first.empty() || !item.second.empty()) throw std::runtime_error("offset must be [dx, dy, dz]");
+        const auto number = item.second.get_value_optional<double>();
+        if (!number) throw std::runtime_error("offset must be [dx, dy, dz] numbers");
+        const double value = *number;
+        if (!std::isfinite(value) || std::abs(value) > 1e30) throw std::runtime_error("offset must be finite");
+        values.push_back(static_cast<float>(value));
+    }
+    if (values.size() != 3) throw std::runtime_error("offset must be [dx, dy, dz]");
+    return make_float3(values[0], values[1], values[2]);
+}
 // Protocol-4 query options this build does not run yet are named, validated, and refused as not_available.
 static void checkVersion4Options(const boost::property_tree::ptree& request) {
     const auto predicate = request.get<std::string>("predicate", "overlap");
@@ -283,7 +309,6 @@ static void checkVersion4Options(const boost::property_tree::ptree& request) {
         if (predicate != "containment") throw std::runtime_error("containment applies to the containment predicate");
     }
     if (predicate != "overlap") throw NotAvailable("The " + predicate + " predicate is not available in this build");
-    if (request.count("offset")) throw NotAvailable("offset is not available in this build");
     if (request.count("collectPairHits")) throw NotAvailable("collectPairHits is not available in this build");
 }
 int main(int argc, char** argv) {
@@ -354,6 +379,7 @@ int main(int argc, char** argv) {
                     maskB = parseMask(request, "maskB", *resident.b);
                     if (maskA) options.maskA = &*maskA;
                     if (maskB) options.maskB = &*maskB;
+                    options.offset = parseOffset(request);
                 }
                 auto result = runtime->queryPair(handle, options);
                 if (request.get<bool>("includePairs", false)) query = std::move(result);

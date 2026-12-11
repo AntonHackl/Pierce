@@ -216,8 +216,13 @@ RuntimeResult QueryRuntime::queryPair(const std::string& handle, const QueryOpti
     const auto masksStart = maskGiven ? Clock::now() : Clock::time_point{};
     const auto selectedA = selection(*resident.a, options.maskA, "A");
     const auto selectedB = selection(*resident.b, options.maskB, "B");
-    // Either side restricted: both directions run the extended program (one filters sources, the other targets).
-    const bool extended = selectedA.mask || selectedB.mask;
+    const bool moved = options.offset.x != 0.0f || options.offset.y != 0.0f || options.offset.z != 0.0f;
+    // Either side restricted, or a move: both directions run the extended program.
+    const bool extended = selectedA.mask || selectedB.mask || moved;
+    if (moved) {
+        p1.origin_offset = options.offset;
+        p2.origin_offset = make_float3(-options.offset.x, -options.offset.y, -options.offset.z);
+    }
     // A direction with no source edge or no selectable target cannot find a pair, and is not traced.
     const bool traceAToB = directions != TraceDirections::BToA && selectedA.edges && selectedB.objects;
     const bool traceBToA = directions != TraceDirections::AToB && selectedB.edges && selectedA.objects;
@@ -230,7 +235,7 @@ RuntimeResult QueryRuntime::queryPair(const std::string& handle, const QueryOpti
     };
     const auto selectionAToB = sourceSelection(selectedA, *resident.a, traceAToB);
     const auto selectionBToA = sourceSelection(selectedB, *resident.b, traceBToA);
-    if (extended) {
+    if (selectedA.mask || selectedB.mask) {
         const bool listA = selectionAToB == SourceSelection::List, listB = selectionBToA == SourceSelection::List;
         const auto maskBytes = [](const Selection& s) { return s.mask ? checkedMultiply(s.mask->size(), sizeof(unsigned int)) : 0; };
         Bytes scratch = 0;
@@ -366,6 +371,7 @@ RuntimeResult QueryRuntime::queryPair(const std::string& handle, const QueryOpti
     result.activeEdgesBToA = resident.activeEdgesBToA = traceBToA ? selectedB.edges : 0;
     result.sourceSelectionAToB = resident.sourceSelectionAToB = selectionAToB;
     result.sourceSelectionBToA = resident.sourceSelectionBToA = selectionBToA;
+    result.offset = resident.offset = moved ? options.offset : make_float3(0.0f, 0.0f, 0.0f);
     result.selectedObjectsA = resident.selectedObjectsA = selectedA.objects;
     result.selectedObjectsB = resident.selectedObjectsB = selectedB.objects;
     result.extendedProgram = resident.extendedProgram = extended;
