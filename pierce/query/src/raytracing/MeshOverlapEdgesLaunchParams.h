@@ -37,4 +37,10 @@ struct MeshOverlapEdgesLaunchParams {
     unsigned int* raw_hit_counters;
     unsigned int* hash_insert_failed;
     int collect_all_hits;
+
+    // Read only by the extended program (__raygen__mesh_overlap_edges_ext, __anyhit__ah_ext), which the runtime
+    // launches for restricted queries. The plain program never reads these fields.
+    const int* edge_list;             // Source edges to trace, ascending; null traces all num_edges edges
+    const unsigned int* target_mask;  // One bit per target object (bit i of word i/32); null accepts all targets
+    const unsigned int* source_mask;  // One bit per source object; an unselected edge returns before tracing
 };

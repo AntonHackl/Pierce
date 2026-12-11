@@ -196,3 +196,89 @@ extern "C" __global__ void __raygen__mesh_overlap_edges() {
         mesh_overlap_edges_params.collision_counts[edgeIdx] = totalHits;
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Extended program: the plain program's edge test, restricted to a list of source edges and to selected target
+// objects. A restricted query launches it in its own pipeline, so the plain query above keeps its exact code.
+// Only the hash-table path exists here: the persistent runtime is its only caller.
+
+static __forceinline__ __device__ bool selected_target(int object) {
+    const unsigned int* mask = mesh_overlap_edges_params.target_mask;
+    return !mask || ((mask[object >> 5] >> (object & 31)) & 1u);
+}
+
+extern "C" __global__ void __anyhit__ah_ext() {
+    const auto& params = mesh_overlap_edges_params;
+    const int target = params.mesh2_triangle_to_object[optixGetPrimitiveIndex()];
+    // A hit on an unselected target is ignored without being inserted or counted; traversal still visited it.
+    if (selected_target(target)) {
+        const int source = static_cast<int>(optixGetPayload_0());
+        if (params.swap_pair_order) insert_hash_table_edges(target, source);
+        else insert_hash_table_edges(source, target);
+        optixSetPayload_1(optixGetPayload_1() + 1);
+    }
+    optixIgnoreIntersection();
+}
+
+static __forceinline__ __device__ int trace_edge_ext(const float3& edgeStart, const float3& edgeEnd,
+                                                     int sourceObjectId) {
+    const auto& params = mesh_overlap_edges_params;
+    const float3 edgeDir = make_float3(edgeEnd.x - edgeStart.x, edgeEnd.y - edgeStart.y, edgeEnd.z - edgeStart.z);
+    const float edgeLength = distance3f(edgeStart, edgeEnd);
+    if (edgeLength <= 0.0f) return 0;
+    const float3 dirNormalized = normalize3f(edgeDir);
+    const float ray_tmax = nextafterf(edgeLength, INFINITY);
+    float current_t_min = nextafterf(0.0f, ray_tmax);
+    if (params.collect_all_hits) {
+        unsigned int source = static_cast<unsigned int>(sourceObjectId);
+        unsigned int hits = 0;
+        unsigned int unused = 0;
+        optixTrace(params.mesh2_handle, edgeStart, dirNormalized,
+                   current_t_min, ray_tmax, 0.0f, OptixVisibilityMask(255),
+                   OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT, 0, 1, 0, source, hits, unused);
+        return hits;
+    }
+    int kMaxIterations = params.overlap_max_iterations;
+    if (kMaxIterations <= 0) kMaxIterations = 100;
+    int hitsFound = 0;
+    for (int iter = 0; iter < kMaxIterations; ++iter) {
+        if (current_t_min > ray_tmax) break;
+        unsigned int hitFlag = 0;
+        unsigned int distance = 0;
+        unsigned int primitiveIndex = 0;
+        optixTrace(params.mesh2_handle, edgeStart, dirNormalized, current_t_min, ray_tmax, 0.0f,
+                   OptixVisibilityMask(255), OPTIX_RAY_FLAG_DISABLE_ANYHIT, 0, 1, 0,
+                   hitFlag, distance, primitiveIndex);
+        if (!hitFlag) break;
+        const float t = __uint_as_float(distance);
+        if (t > ray_tmax) break;
+        const int objectIdTarget = params.mesh2_triangle_to_object[primitiveIndex];
+        if (selected_target(objectIdTarget)) {
+            hitsFound++;
+            if (params.swap_pair_order) insert_hash_table_edges(objectIdTarget, sourceObjectId);
+            else insert_hash_table_edges(sourceObjectId, objectIdTarget);
+        }
+        float next_t_min = nextafterf(t, ray_tmax);
+        if (next_t_min <= current_t_min) next_t_min = nextafterf(current_t_min, ray_tmax);
+        if (next_t_min <= current_t_min) break;
+        current_t_min = next_t_min;
+    }
+    return hitsFound;
+}
+
+extern "C" __global__ void __raygen__mesh_overlap_edges_ext() {
+    const auto& params = mesh_overlap_edges_params;
+    const uint3 idx = optixGetLaunchIndex();
+    const uint3 dim = optixGetLaunchDimensions();
+    const int lane = idx.x + idx.y * dim.x + idx.z * dim.x * dim.y;
+    if (lane >= params.num_edges) return;
+    // A sparse source selection comes as a list of its edges; a dense one as a bitmask, checked here before
+    // the ray. Either way an unselected source edge traces no ray.
+    const int edgeIdx = params.edge_list ? params.edge_list[lane] : lane;
+    const int source = params.edge_source_object_ids[edgeIdx];
+    if (params.source_mask && !((params.source_mask[source >> 5] >> (source & 31)) & 1u)) return;
+    const int totalHits = trace_edge_ext(params.edge_starts[edgeIdx], params.edge_ends[edgeIdx], source);
+    if (totalHits && params.raw_hit_counters) {
+        atomicAdd(&params.raw_hit_counters[lane & (overlapRawHitShards - 1)], totalHits);
+    }
+}

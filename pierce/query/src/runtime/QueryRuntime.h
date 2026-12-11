@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <memory>
 #include <chrono>
+#include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
@@ -28,6 +29,11 @@ struct ResidentDataset {
     EdgeMeshData edges;
     Bytes serial = 0;
     long long loadUs = 0;
+    // The object -> edges index, kept on the host: objects are 0..objectCount-1, and objectEdgeCounts[o] is the
+    // number of edges whose source is object o. The edges themselves stay in their spatial order on the device;
+    // a restricted query selects them there. Not GPU memory, so not part of allocatedBytes().
+    int objectCount = 0;
+    std::vector<int> objectEdgeCounts;
     ResidentDataset(OptixContext& context, DatasetVersion version, MemoryBudget& budget, bool retainHostGeometry);
     ~ResidentDataset();
     // Exact byte sizes passed to cudaMalloc for each resident buffer.
@@ -44,9 +50,27 @@ struct ResidentDataset {
 // surfaces or only B's against A's. The single-direction queries exist to attribute pairs to the side whose
 // edges found them; their results are not the overlap predicate on their own.
 enum class TraceDirections { Both, AToB, BToA };
+// How a restricted direction picks its source edges. A sparse selection (under half of the side's edges) is
+// compacted into a list of edge indices, so the launch covers only those edges; a dense one launches every
+// edge and returns early on unselected ones, which saves allocating and writing a list of nearly all edges.
+enum class SourceSelection { All, List, Mask };
+// Selects objects of one dataset: bit o of word o/32 selects object o. It has (objectCount + 31) / 32 words.
+using ObjectMask = std::vector<std::uint32_t>;
+struct QueryOptions {
+    bool collectAllHits = false;
+    // > 0 sizes the hash table for that many pairs instead of the estimate (see queryPair).
+    long long expectedPairs = 0;
+    TraceDirections directions = TraceDirections::Both;
+    // Restrict the join to the selected objects of A or B; null selects every object. A's edges trace only
+    // from selected A objects, and hits count only on selected B objects (and the same for B's edges).
+    const ObjectMask* maskA = nullptr;
+    const ObjectMask* maskB = nullptr;
+};
 
 struct QueryPhaseTimings {
     long long estimationUs = 0, traceUs = 0, compactionUs = 0, downloadUs = 0;
+    // Restricted queries only: uploading the masks and selecting the source edges (0 otherwise).
+    long long masksUs = 0;
     // The two launches within traceUs: edges of A against B's triangles, then edges of B against A's.
     long long traceAToBUs = 0, traceBToAUs = 0;
 };
@@ -62,6 +86,12 @@ struct RuntimeResult {
     // What was traced: the directions, and how many edge rays each direction launched (0 when not traced).
     TraceDirections directions = TraceDirections::Both;
     Bytes activeEdgesAToB = 0, activeEdgesBToA = 0;
+    // Objects selected on each side, and whether the extended (restricted) program ran. A mask that selects
+    // every object of its side counts as no mask.
+    Bytes selectedObjectsA = 0, selectedObjectsB = 0;
+    bool extendedProgram = false;
+    // How each direction selected its source edges: all of them, a compacted list, or a bitmask check.
+    SourceSelection sourceSelectionAToB = SourceSelection::All, sourceSelectionBToA = SourceSelection::All;
 };
 struct ResidentPair {
     std::string key, handle, pathA, pathB;
@@ -74,6 +104,9 @@ struct ResidentPair {
     QueryPhaseTimings phaseTimings;
     TraceDirections directions = TraceDirections::Both;
     Bytes activeEdgesAToB = 0, activeEdgesBToA = 0;
+    Bytes selectedObjectsA = 0, selectedObjectsB = 0;
+    bool extendedProgram = false;
+    SourceSelection sourceSelectionAToB = SourceSelection::All, sourceSelectionBToA = SourceSelection::All;
     size_t allocatedBytes() const { return a == b ? a->allocatedBytes() : checkedAdd(a->allocatedBytes(), b->allocatedBytes()); }
 };
 // All operations run on one owning thread. Declaration order destroys resident
@@ -92,7 +125,7 @@ public:
     // With shareDatasets off, every pair loads its own copy of each file (memory profiling only).
     explicit QueryRuntime(const std::string& ptx, MemoryProvider provider = {}, bool retainHostGeometry = false,
                           bool shareDatasets = true)
-        : launcher_(context_, ptx), budget_(std::move(provider)), retainHostGeometry_(retainHostGeometry),
+        : launcher_(context_, ptx, true), budget_(std::move(provider)), retainHostGeometry_(retainHostGeometry),
           shareDatasets_(shareDatasets) {}
     void setObservingMemory(bool observing) { budget_.setObserving(observing); }
     const ResidentPair& loadPair(const std::string& key, const std::string& a, const std::string& b);
@@ -101,6 +134,9 @@ public:
     // runs and reports its value. Results are identical either way; only the table size and retries change.
     RuntimeResult queryPair(const std::string& handle, bool collectAllHits = false, long long expectedPairs = 0,
                             TraceDirections directions = TraceDirections::Both);
+    // A query without masks runs the plain program, exactly as the overload above. With a mask that leaves out
+    // an object, its directions run the extended program, and selecting the source edges is timed as masksUs.
+    RuntimeResult queryPair(const std::string& handle, const QueryOptions& options);
     const ResidentPair& pair(const std::string& handle) const;
     const auto& pairs() const { return pairs_; }
     size_t datasetBytes() const;
