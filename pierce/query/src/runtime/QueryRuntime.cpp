@@ -235,6 +235,10 @@ RuntimeResult QueryRuntime::queryPair(const std::string& handle, bool collectAll
     resident.statsBytes = result.statsBytes;
     resident.hashAttempts = result.hashAttempts;
     resident.sizedPairCount = result.sizedPairCount;
+    // Recorded after the timer stopped: descriptive only.
+    result.directions = resident.directions = directions;
+    result.activeEdgesAToB = resident.activeEdgesAToB = directions != TraceDirections::BToA ? p1.num_edges : 0;
+    result.activeEdgesBToA = resident.activeEdgesBToA = directions != TraceDirections::AToB ? p2.num_edges : 0;
     return result;
 }
 }

@@ -59,6 +59,9 @@ struct RuntimeResult {
     Bytes estimationScratchBytes = 0, statsBytes = 0, hashAttempts = 0;
     // Pair count the hash table was sized for: a caller-supplied expectation, or else the estimate.
     Bytes sizedPairCount = 0;
+    // What was traced: the directions, and how many edge rays each direction launched (0 when not traced).
+    TraceDirections directions = TraceDirections::Both;
+    Bytes activeEdgesAToB = 0, activeEdgesBToA = 0;
 };
 struct ResidentPair {
     std::string key, handle, pathA, pathB;
@@ -69,6 +72,8 @@ struct ResidentPair {
     Bytes estimationScratchBytes = 0, statsBytes = 0, hashAttempts = 0, sizedPairCount = 0;
     long long queryExecutionUs = 0, benchmarkPhaseSumUs = 0;
     QueryPhaseTimings phaseTimings;
+    TraceDirections directions = TraceDirections::Both;
+    Bytes activeEdgesAToB = 0, activeEdgesBToA = 0;
     size_t allocatedBytes() const { return a == b ? a->allocatedBytes() : checkedAdd(a->allocatedBytes(), b->allocatedBytes()); }
 };
 // All operations run on one owning thread. Declaration order destroys resident
