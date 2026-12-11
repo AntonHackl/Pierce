@@ -137,7 +137,8 @@ size_t QueryRuntime::datasetBytes() const {
     }
     return bytes;
 }
-RuntimeResult QueryRuntime::queryPair(const std::string& handle, bool collectAllHits, long long expectedPairs) {
+RuntimeResult QueryRuntime::queryPair(const std::string& handle, bool collectAllHits, long long expectedPairs,
+                                      TraceDirections directions) {
     pair(handle);
     auto& resident = *pairs_.at(handle);
     budget_.begin();
@@ -181,10 +182,10 @@ RuntimeResult QueryRuntime::queryPair(const std::string& handle, bool collectAll
 
         // Each launch synchronizes before it returns, so the two directions are timed one after the other.
         const auto traceStart = Clock::now();
-        launcher_.launchMesh1ToMesh2(p1, p1.num_edges);
+        if (directions != TraceDirections::BToA) launcher_.launchMesh1ToMesh2(p1, p1.num_edges);
         result.phaseTimings.traceAToBUs += elapsed(traceStart);
         const auto traceBToAStart = Clock::now();
-        launcher_.launchMesh2ToMesh1(p2, p2.num_edges);
+        if (directions != TraceDirections::AToB) launcher_.launchMesh2ToMesh1(p2, p2.num_edges);
         result.phaseTimings.traceBToAUs += elapsed(traceBToAStart);
         unsigned int failed = 0;
         CUDA_CHECK(cudaMemcpy(&failed, stats, sizeof(failed), cudaMemcpyDeviceToHost));

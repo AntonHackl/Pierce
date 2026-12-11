@@ -195,9 +195,15 @@ int main(int argc, char** argv) {
                 initialize();
             } else if (command == "query") {
                 if (!runtime) throw std::runtime_error("Load a pair before querying");
+                const auto directions = request.get<std::string>("directions", "both");
+                if (directions != "both" && directions != "aToB" && directions != "bToA")
+                    throw std::runtime_error("directions must be both, aToB or bToA");
                 auto result = runtime->queryPair(request.get<std::string>("pairHandle"),
                                                  request.get<bool>("collectAllHits", false),
-                                                 request.get<long long>("expectedPairCount", 0));
+                                                 request.get<long long>("expectedPairCount", 0),
+                                                 directions == "aToB" ? pierce::TraceDirections::AToB :
+                                                 directions == "bToA" ? pierce::TraceDirections::BToA :
+                                                                        pierce::TraceDirections::Both);
                 if (request.get<bool>("includePairs", false)) query = std::move(result);
             } else if (command == "unload") {
                 if (!runtime) throw std::runtime_error("Pair is unloaded");

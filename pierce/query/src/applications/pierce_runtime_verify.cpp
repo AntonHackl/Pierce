@@ -61,6 +61,15 @@ int main(int argc, char** argv) {
         }
         require(runtime.reads() == 2 && runtime.uploads() == 2 && runtime.builds() == 2,
                 "Repeated queries rebuilt datasets");
+        {
+            // Single-direction runs: each finds a subset, together exactly the full result.
+            const auto aToB = pairs(runtime.queryPair(a, false, expected.size(), pierce::TraceDirections::AToB));
+            const auto bToA = pairs(runtime.queryPair(a, false, expected.size(), pierce::TraceDirections::BToA));
+            Pairs both = aToB;
+            both.insert(bToA.begin(), bToA.end());
+            require(!aToB.empty() && !bToA.empty() && both == baseline, "Single-direction results differ from the full result");
+            require(pairs(runtime.queryPair(a)) == baseline, "Full query changed after single-direction runs");
+        }
         const auto afterHundred = freeBytes();
         // Driver caches and other desktop GPU clients may move global free memory.
         require(afterHundred + (16ULL << 20) >= afterSecond, "GPU free memory declined by over 16 MiB");
@@ -105,7 +114,7 @@ int main(int argc, char** argv) {
         runtime.loadPair("small", argv[1], argv[4]);
         require(runtime.queryPair(runtime.pairs().begin()->second->handle).pairs.empty(), "Zero fixture returned pairs");
         runtime.unloadPair(runtime.pairs().begin()->first);
-        std::cout << "PASS: 100 resident queries, full baseline/analytical pair equality, stable handles and indexes, "
+        std::cout << "PASS: 100 resident queries, full baseline/analytical pair equality, single-direction union, stable handles and indexes, "
                      "5 reload cycles, stale handles, atomic failure, underestimated and zero results.\n"
                   << "Resident dataset GPU bytes: " << residentBytes << "; free bytes after queries 2/100: "
                   << afterSecond << "/" << afterHundred << "\n";
