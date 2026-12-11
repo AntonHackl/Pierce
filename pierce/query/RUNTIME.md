@@ -235,9 +235,13 @@ The result of a masked query equals the unmasked result filtered to pairs whose 
 - A mask that selects every object of its side counts as no mask. With no restricting mask (and no offset), the
   query runs the plain program, exactly as an unmasked query. With one, both directions run the extended
   program, a second OptiX pipeline built from the same module whose raygen reads the edge list or source mask
-  and applies the offset, and whose any-hit checks the target mask; the plain program's code is unchanged. The masks phase (`phaseTimingsUs.masks`,
-  inside `queryExecutionUs` and `benchmarkPhaseSumUs`) covers counting the selection, uploading the masks and
-  compacting edge lists.
+  and applies the offset, and whose any-hit checks the target mask; the plain program's code is unchanged. The
+  masks phase (`phaseTimingsUs.masks`, inside `queryExecutionUs` and `benchmarkPhaseSumUs`) covers counting the
+  selection, uploading the masks and compacting edge lists.
+- The first restricted query of a worker process pays one-time start-up costs: about 0.2 s for the first run of
+  the extended program and 0.29 s for the first compacted edge list (`sourceSelection` `list`), measured by the
+  explorer's backend at `54a2339` on skins (slabs rated 120 min or more) x ventilation, whose next run took 6 ms.
+  Before timing restricted queries, run one with each source selection (`list` and `mask`) untimed.
 - A direction with no selected source edge, or no selected target object, cannot find a pair and is not traced
   (its `activeEdges` is 0). `directions` combines with masks.
 - Sizing is unchanged: for an unshifted query, the unmasked result's count is an exact upper bound on a masked
