@@ -289,7 +289,9 @@ static float3 parseOffset(const boost::property_tree::ptree& request) {
     std::vector<float> values;
     for (const auto& item : *node) {
         if (!item.first.empty() || !item.second.empty()) throw std::runtime_error("offset must be [dx, dy, dz]");
-        const double value = item.second.get_value<double>();
+        const auto number = item.second.get_value_optional<double>();
+        if (!number) throw std::runtime_error("offset must be [dx, dy, dz] numbers");
+        const double value = *number;
         if (!std::isfinite(value) || std::abs(value) > 1e30) throw std::runtime_error("offset must be finite");
         values.push_back(static_cast<float>(value));
     }

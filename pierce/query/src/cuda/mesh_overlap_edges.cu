@@ -207,14 +207,22 @@ static __forceinline__ __device__ bool selected_target(int object) {
     return !mask || ((mask[object >> 5] >> (object & 31)) & 1u);
 }
 
+// Inserts a pair unless this attempt has already overflowed the table. The runtime discards an overflowed attempt
+// and retries it with a larger table, so the remaining hits would only probe a full table (up to 5000 slots each).
+static __forceinline__ __device__ void insert_pair_ext(int a, int b) {
+    const unsigned int* failed = mesh_overlap_edges_params.hash_insert_failed;
+    if (failed && *static_cast<const volatile unsigned int*>(failed)) return;
+    insert_hash_table_edges(a, b);
+}
+
 extern "C" __global__ void __anyhit__ah_ext() {
     const auto& params = mesh_overlap_edges_params;
     const int target = params.mesh2_triangle_to_object[optixGetPrimitiveIndex()];
     // A hit on an unselected target is ignored without being inserted or counted; traversal still visited it.
     if (selected_target(target)) {
         const int source = static_cast<int>(optixGetPayload_0());
-        if (params.swap_pair_order) insert_hash_table_edges(target, source);
-        else insert_hash_table_edges(source, target);
+        if (params.swap_pair_order) insert_pair_ext(target, source);
+        else insert_pair_ext(source, target);
         optixSetPayload_1(optixGetPayload_1() + 1);
     }
     optixIgnoreIntersection();
@@ -255,8 +263,8 @@ static __forceinline__ __device__ int trace_edge_ext(const float3& edgeStart, co
         const int objectIdTarget = params.mesh2_triangle_to_object[primitiveIndex];
         if (selected_target(objectIdTarget)) {
             hitsFound++;
-            if (params.swap_pair_order) insert_hash_table_edges(objectIdTarget, sourceObjectId);
-            else insert_hash_table_edges(sourceObjectId, objectIdTarget);
+            if (params.swap_pair_order) insert_pair_ext(objectIdTarget, sourceObjectId);
+            else insert_pair_ext(sourceObjectId, objectIdTarget);
         }
         float next_t_min = nextafterf(t, ray_tmax);
         if (next_t_min <= current_t_min) next_t_min = nextafterf(current_t_min, ray_tmax);

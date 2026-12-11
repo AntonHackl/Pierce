@@ -135,7 +135,9 @@ The version-4 command `sweep` (one request, many offsets) is named but not avail
 or uploaded: A's edge rays start at their stored endpoints plus the offset and are traced against B's BVH, and
 B's edge rays start at their endpoints minus the offset against A's BVH. The addition is float32, on the
 device. To move B by v instead, send `-v`. The grid estimate (`estimatedPairCount`) ignores the move; for a
-moved query, size the table yourself (`expectedPairCount`) or accept regrows (`hashAttempts`).
+moved query, size the table yourself (`expectedPairCount`) or accept regrows (`hashAttempts`). In the extended
+program an attempt that overflows the table stops inserting, so a regrow costs about one more trace; the plain
+program keeps probing until its launch ends.
 
 A query with a nonzero offset runs the extended program (see Masks) in both directions; `[0, 0, 0]` is no move
 and runs the plain program. Offsets combine with masks and `directions`.
