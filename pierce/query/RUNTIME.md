@@ -96,12 +96,12 @@ version-4-only field (`predicate`, `containment`, `offset`, `maskA`, `maskB`, `i
 | `offset` | `[dx, dy, dz]` | Moves A by this vector relative to B before the join, without rebuilding anything |
 | `maskA`, `maskB` | base64 bitset | Restricts the join to the selected objects of A or B |
 | `includeFlags` | boolean | With `includePairs`, adds `resultFlags` |
-| `collectPairHits` | `{objectA, objectB, limit}` | Returns the edge rays and hits of one pair |
+| `collectPairHits` | `{objectA, objectB, limit}` | Returns the edge rays and hits between two objects (see Pair hits) |
 
 A field the protocol names but this build cannot run yet fails with `code: "not_available"` (the request is
 validated first). `status.capabilities` lists what this build runs:
 `{"predicates": ["overlap"], "directions": true, "masks": true, "offset": true, "sweep": true,
-"pairHits": false, "flags": true}`. `predicates` containing `containment` is the containment capability.
+"pairHits": true, "flags": true}`. `predicates` containing `containment` is the containment capability.
 `status.protocolVersions` is `[3, 4]`. Both appear in version-4 replies only.
 
 `resultFlags` holds one integer per pair, in `resultPairs` order: bit 1 = found from A's edges, 2 = from B's
@@ -186,6 +186,30 @@ The reply's `data` is the status snapshot with an added `sweep`:
 A point's `queryUs` is not a query's `queryExecutionUs`: a query also estimates, allocates its table and
 downloads its pairs. A sweep changes no pair's `lastResult` or `completedQueries`.
 
+### Pair hits
+
+`collectPairHits: {objectA, objectB, limit}` shows how the join finds one pair: it runs the query restricted
+to object `objectA` of A and `objectB` of B (do not send masks with it) and records every hit between them.
+`limit` (default 10000, at most 1000000) caps the hits kept; all hits are counted. It always collects all hits
+(the any-hit path, as `collectAllHits`), runs the extended program, and combines with `offset` and
+`directions`. Its time is that of a restricted query plus writing the hits; it is a diagnostic, not a timed
+join. The reply's `data` gains `pairHits`:
+
+| Field | Meaning |
+| --- | --- |
+| `objectA`, `objectB`, `limit` | As requested |
+| `hitCount`, `truncated` | Every hit counted; `truncated` when more than `limit` hits were found |
+| `raysA`, `raysB` | Each traced edge of the object as `[edge, x0, y0, z0, x1, y1, z1]` (dataset edge index, then its endpoints), in ascending edge order; empty for a direction not traced |
+| `hits` | Each hit as `[direction, edge, triangle, t, ax, ay, az, bx, by, bz, cx, cy, cz]`, in no particular order |
+
+Coordinates are in the frame where A is moved by the offset and B stays: A's rays and the triangles of A that
+B's edges hit are moved, B's are not. In a hit, `direction` is 0 for an edge of A crossing a triangle of B and
+1 for an edge of B crossing a triangle of A; `edge` indexes the source side's edges (as in its rays), `triangle`
+the target dataset's triangles, and `a`, `b`, `c` are that triangle's vertices. `t` is the distance from the
+edge's start to the crossing, so the crossing is `start + t * (end - start) / |end - start|`. `hitCount`
+equals the query's `rawHitCount`. The pair itself is in `resultPairs` (with `includePairs`): `[objectA,
+objectB]` when the join finds it, nothing otherwise, and then there are no hits.
+
 ### Masks
 
 `maskA` and `maskB` restrict a query to selected objects of A and B. A mask is the base64 encoding of a byte
@@ -211,9 +235,13 @@ The result of a masked query equals the unmasked result filtered to pairs whose 
 - A mask that selects every object of its side counts as no mask. With no restricting mask (and no offset), the
   query runs the plain program, exactly as an unmasked query. With one, both directions run the extended
   program, a second OptiX pipeline built from the same module whose raygen reads the edge list or source mask
-  and applies the offset, and whose any-hit checks the target mask; the plain program's code is unchanged. The masks phase (`phaseTimingsUs.masks`,
-  inside `queryExecutionUs` and `benchmarkPhaseSumUs`) covers counting the selection, uploading the masks and
-  compacting edge lists.
+  and applies the offset, and whose any-hit checks the target mask; the plain program's code is unchanged. The
+  masks phase (`phaseTimingsUs.masks`, inside `queryExecutionUs` and `benchmarkPhaseSumUs`) covers counting the
+  selection, uploading the masks and compacting edge lists.
+- The first restricted query of a worker process pays one-time start-up costs: about 0.2 s for the first run of
+  the extended program and 0.29 s for the first compacted edge list (`sourceSelection` `list`), measured by the
+  explorer's backend at `54a2339` on skins (slabs rated 120 min or more) x ventilation, whose next run took 6 ms.
+  Before timing restricted queries, run one with each source selection (`list` and `mask`) untimed.
 - A direction with no selected source edge, or no selected target object, cannot find a pair and is not traced
   (its `activeEdges` is 0). `directions` combines with masks.
 - Sizing is unchanged: for an unshifted query, the unmasked result's count is an exact upper bound on a masked
@@ -245,7 +273,9 @@ a forced regrow, list and bitmask source selection, a full mask running the plai
 wrong-sized mask), offsets equal to translated copies away from contact (the cube workload moved back from a
 10 km shift; two boxes moved into overlap, short of it and past it, both directions together and apart),
 sweeps whose counts equal the single queries (with a regrow at one offset kept for the next, masks, and the
-cached estimate), a needle through a slab found from the needle's edges only, reloads, failure paths, underestimated queries that
+cached estimate), pair hits checked against the files (rays = the objects' edges, each hit's triangle and
+vertices, the crossing on its edge and its triangle's plane, hit count = raw hits, a limit, a pair not found,
+and B's edges crossing A's moved face), a needle through a slab found from the needle's edges only, reloads, failure paths, underestimated queries that
 require hash growth, and zero results.
 
 `pierce_multi_verify small-a small-b large-a large-b small.csv large.csv` checks

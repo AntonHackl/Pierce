@@ -187,8 +187,10 @@ struct Restriction {
     std::unique_ptr<int, DeviceRelease> listA, listB;
     bool masked() const { return a.mask || b.mask; }
 };
+// forceLists compacts every restricted, traced side into a list (pair hits return the listed edges).
 static Restriction restrictLaunch(const ResidentPair& resident, const QueryOptions& options, MemoryBudget& budget,
-                                  MeshOverlapEdgesLaunchParams& p1, MeshOverlapEdgesLaunchParams& p2) {
+                                  MeshOverlapEdgesLaunchParams& p1, MeshOverlapEdgesLaunchParams& p2,
+                                  bool forceLists = false) {
     Restriction r;
     r.a = selection(*resident.a, options.maskA, "A");
     r.b = selection(*resident.b, options.maskB, "B");
@@ -196,9 +198,10 @@ static Restriction restrictLaunch(const ResidentPair& resident, const QueryOptio
     r.traceAToB = options.directions != TraceDirections::BToA && r.a.edges && r.b.objects;
     r.traceBToA = options.directions != TraceDirections::AToB && r.b.edges && r.a.objects;
     // Sparse source selections are compacted into lists; dense ones are checked by bitmask in the raygen.
-    auto sourceSelection = [](const Selection& s, const ResidentDataset& d, bool traced) {
+    auto sourceSelection = [forceLists](const Selection& s, const ResidentDataset& d, bool traced) {
         if (!s.mask || !traced) return SourceSelection::All;
-        return 2 * s.edges < static_cast<Bytes>(d.edges.num_edges) ? SourceSelection::List : SourceSelection::Mask;
+        return forceLists || 2 * s.edges < static_cast<Bytes>(d.edges.num_edges) ? SourceSelection::List
+                                                                                 : SourceSelection::Mask;
     };
     r.aToB = sourceSelection(r.a, *resident.a, r.traceAToB);
     r.bToA = sourceSelection(r.b, *resident.b, r.traceBToA);
@@ -281,12 +284,34 @@ RuntimeResult QueryRuntime::queryPair(const std::string& handle, const QueryOpti
     // a list selected on the device in their stored order, and the other side's edges ignore hits on its
     // unselected objects. Traversal still visits those triangles: a target mask filters hits, it does not prune
     // the BVH. Without masks nothing here runs and both directions launch the plain program.
-    const bool maskGiven = options.maskA || options.maskB;
+    const auto* pairHits = options.pairHits;
+    const bool maskGiven = options.maskA || options.maskB || pairHits != nullptr;
     const auto masksStart = maskGiven ? Clock::now() : Clock::time_point{};
-    const auto restriction = restrictLaunch(resident, options, budget_, p1, p2);
+    // Pair hits select one object per side, list both sides' edges, and collect every hit (the any-hit path).
+    ObjectMask hitMaskA, hitMaskB;
+    QueryOptions hitOptions;
+    if (pairHits) {
+        if (options.maskA || options.maskB) throw std::runtime_error("Pair hits select their own objects; pass no masks");
+        auto single = [](const ResidentDataset& d, int object, const char* side) {
+            if (object < 0 || object >= d.objectCount)
+                throw std::runtime_error(std::string("Pair-hits object ") + side + " " + std::to_string(object) +
+                                         " is not in 0.." + std::to_string(d.objectCount - 1));
+            ObjectMask m((static_cast<size_t>(d.objectCount) + 31) / 32, 0);
+            m[object >> 5] |= 1u << (object & 31);
+            return m;
+        };
+        if (pairHits->limit == 0) throw std::runtime_error("Pair hits need a limit of at least 1");
+        hitMaskA = single(*resident.a, pairHits->objectA, "A");
+        hitMaskB = single(*resident.b, pairHits->objectB, "B");
+        hitOptions = options;
+        hitOptions.maskA = &hitMaskA;
+        hitOptions.maskB = &hitMaskB;
+        p1.collect_all_hits = p2.collect_all_hits = 1;
+    }
+    const auto restriction = restrictLaunch(resident, pairHits ? hitOptions : options, budget_, p1, p2, pairHits != nullptr);
     const bool moved = options.offset.x != 0.0f || options.offset.y != 0.0f || options.offset.z != 0.0f;
-    // Either side restricted, or a move: both directions run the extended program.
-    const bool extended = restriction.masked() || moved;
+    // Either side restricted, a move, or pair hits: both directions run the extended program.
+    const bool extended = restriction.masked() || moved || pairHits != nullptr;
     if (moved) {
         p1.origin_offset = options.offset;
         p2.origin_offset = make_float3(-options.offset.x, -options.offset.y, -options.offset.z);
@@ -294,12 +319,29 @@ RuntimeResult QueryRuntime::queryPair(const std::string& handle, const QueryOpti
     const bool traceAToB = restriction.traceAToB, traceBToA = restriction.traceBToA;
     if (maskGiven) result.phaseTimings.masksUs = elapsed(masksStart);
 
+    std::unique_ptr<PairHit, DeviceRelease> ownHits;
+    std::unique_ptr<unsigned int, DeviceRelease> ownHitCount;
+    if (pairHits) {
+        budget_.check(checkedAdd(checkedMultiply(pairHits->limit, sizeof(PairHit)), sizeof(unsigned int)),
+                      "query_pair_hits");
+        PairHit* hits = nullptr;
+        CUDA_CHECK(cudaMalloc(&hits, checkedMultiply(pairHits->limit, sizeof(PairHit))));
+        ownHits.reset(hits);
+        unsigned int* count = nullptr;
+        CUDA_CHECK(cudaMalloc(&count, sizeof(unsigned int)));
+        ownHitCount.reset(count);
+        p1.pair_hits = p2.pair_hits = hits;
+        p1.pair_hit_count = p2.pair_hit_count = count;
+        p1.pair_hit_capacity = p2.pair_hit_capacity = pairHits->limit;
+    }
+
     const long long sizedFor = expectedPairs > 0 ? expectedPairs : estimated;
     result.sizedPairCount = sizedFor > 0 ? static_cast<Bytes>(sizedFor) : 0;
     auto slots = sizedFor > 0 ? std::min<Bytes>(estimatedOverlapHashSlots(sizedFor), maxSlots) : 1025;
     p1.use_hash_table = p2.use_hash_table = 1;
     for (;;) {
         ++result.hashAttempts;
+        if (pairHits) CUDA_CHECK(cudaMemset(ownHitCount.get(), 0, sizeof(unsigned int)));
         result.hashTableBytes = checkedMultiply(slots, sizeof(unsigned long long));
         budget_.check(checkedAdd(result.hashTableBytes, statsBytes), "query_hash_table");
         unsigned long long* table = nullptr;
@@ -389,6 +431,53 @@ RuntimeResult QueryRuntime::queryPair(const std::string& handle, const QueryOpti
     result.selectedObjectsA = resident.selectedObjectsA = restriction.a.objects;
     result.selectedObjectsB = resident.selectedObjectsB = restriction.b.objects;
     result.extendedProgram = resident.extendedProgram = extended;
+    if (pairHits) {
+        // After the timer: download the hits and gather each traced object's edges.
+        PairHitsResult out;
+        out.objectA = pairHits->objectA;
+        out.objectB = pairHits->objectB;
+        out.limit = pairHits->limit;
+        unsigned int count = 0;
+        CUDA_CHECK(cudaMemcpy(&count, ownHitCount.get(), sizeof(count), cudaMemcpyDeviceToHost));
+        out.hitCount = count;
+        out.hits.resize(std::min(count, pairHits->limit));
+        if (!out.hits.empty())
+            CUDA_CHECK(cudaMemcpy(out.hits.data(), ownHits.get(), out.hits.size() * sizeof(PairHit), cudaMemcpyDeviceToHost));
+        const float3 move = moved ? options.offset : make_float3(0.0f, 0.0f, 0.0f);
+        auto shift = [](float3& v, const float3& by) { v = make_float3(v.x + by.x, v.y + by.y, v.z + by.z); };
+        // Hits of B's edges lie on A's triangles, which the reported frame moves with A.
+        for (auto& hit : out.hits) if (hit.direction == 1) for (auto& v : hit.vertices) shift(v, move);
+        auto rays = [&](const MeshOverlapEdgesLaunchParams& p, const ResidentDataset& d, bool traced, const float3& by,
+                        std::vector<int>& edges, std::vector<float3>& starts, std::vector<float3>& ends) {
+            if (!traced) return;
+            const size_t n = static_cast<size_t>(p.num_edges);
+            edges.resize(n);
+            starts.resize(n);
+            ends.resize(n);
+            if (!n) return;
+            if (p.edge_list) {
+                const Bytes bytes = checkedMultiply(n, sizeof(float3));
+                budget_.check(checkedMultiply(bytes, 2), "query_pair_hit_rays");
+                float3* gathered = nullptr;
+                CUDA_CHECK(cudaMalloc(&gathered, 2 * bytes));
+                std::unique_ptr<float3, DeviceRelease> own(gathered);
+                gather_edges(p.edge_list, p.num_edges, d.edges.d_edge_starts, d.edges.d_edge_ends, gathered, gathered + n);
+                CUDA_CHECK(cudaMemcpy(edges.data(), p.edge_list, n * sizeof(int), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(starts.data(), gathered, bytes, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(ends.data(), gathered + n, bytes, cudaMemcpyDeviceToHost));
+            } else {
+                // The object is its dataset's only one (a full selection): every edge is its edge.
+                std::iota(edges.begin(), edges.end(), 0);
+                CUDA_CHECK(cudaMemcpy(starts.data(), d.edges.d_edge_starts, n * sizeof(float3), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(ends.data(), d.edges.d_edge_ends, n * sizeof(float3), cudaMemcpyDeviceToHost));
+            }
+            for (auto& v : starts) shift(v, by);
+            for (auto& v : ends) shift(v, by);
+        };
+        rays(p1, *resident.a, traceAToB, move, out.edgesA, out.startsA, out.endsA);
+        rays(p2, *resident.b, traceBToA, make_float3(0.0f, 0.0f, 0.0f), out.edgesB, out.startsB, out.endsB);
+        result.pairHits = std::move(out);
+    }
     return result;
 }
 

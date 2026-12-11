@@ -224,12 +224,28 @@ extern "C" __global__ void __anyhit__ah_ext() {
         if (params.swap_pair_order) insert_pair_ext(target, source);
         else insert_pair_ext(source, target);
         optixSetPayload_1(optixGetPayload_1() + 1);
+        if (params.pair_hits) {
+            // A pair-hits query records the crossing: payload 2 carries the edge, the ray's tmax is the hit's t.
+            const unsigned int slot = atomicAdd(params.pair_hit_count, 1u);
+            if (slot < params.pair_hit_capacity) {
+                PairHit& hit = params.pair_hits[slot];
+                const int triangle = static_cast<int>(optixGetPrimitiveIndex());
+                const uint3 corners = params.mesh2_indices[triangle];
+                hit.edge = static_cast<int>(optixGetPayload_2());
+                hit.triangle = triangle;
+                hit.t = optixGetRayTmax();
+                hit.direction = params.swap_pair_order;
+                hit.vertices[0] = params.mesh2_vertices[corners.x];
+                hit.vertices[1] = params.mesh2_vertices[corners.y];
+                hit.vertices[2] = params.mesh2_vertices[corners.z];
+            }
+        }
     }
     optixIgnoreIntersection();
 }
 
 static __forceinline__ __device__ int trace_edge_ext(const float3& edgeStart, const float3& edgeEnd,
-                                                     int sourceObjectId) {
+                                                     int sourceObjectId, int edgeIdx) {
     const auto& params = mesh_overlap_edges_params;
     const float3 edgeDir = make_float3(edgeEnd.x - edgeStart.x, edgeEnd.y - edgeStart.y, edgeEnd.z - edgeStart.z);
     const float edgeLength = distance3f(edgeStart, edgeEnd);
@@ -240,10 +256,10 @@ static __forceinline__ __device__ int trace_edge_ext(const float3& edgeStart, co
     if (params.collect_all_hits) {
         unsigned int source = static_cast<unsigned int>(sourceObjectId);
         unsigned int hits = 0;
-        unsigned int unused = 0;
+        unsigned int edge = static_cast<unsigned int>(edgeIdx);
         optixTrace(params.mesh2_handle, edgeStart, dirNormalized,
                    current_t_min, ray_tmax, 0.0f, OptixVisibilityMask(255),
-                   OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT, 0, 1, 0, source, hits, unused);
+                   OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT, 0, 1, 0, source, hits, edge);
         return hits;
     }
     int kMaxIterations = params.overlap_max_iterations;
@@ -288,7 +304,8 @@ extern "C" __global__ void __raygen__mesh_overlap_edges_ext() {
     // A move translates the source edges; the target's BVH stays where it was built.
     const float3 start = params.edge_starts[edgeIdx], end = params.edge_ends[edgeIdx], move = params.origin_offset;
     const int totalHits = trace_edge_ext(make_float3(start.x + move.x, start.y + move.y, start.z + move.z),
-                                         make_float3(end.x + move.x, end.y + move.y, end.z + move.z), source);
+                                         make_float3(end.x + move.x, end.y + move.y, end.z + move.z), source,
+                                         edgeIdx);
     if (totalHits && params.raw_hit_counters) {
         atomicAdd(&params.raw_hit_counters[lane & (overlapRawHitShards - 1)], totalHits);
     }

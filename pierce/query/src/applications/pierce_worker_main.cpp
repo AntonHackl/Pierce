@@ -7,6 +7,7 @@
 #include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -154,13 +155,45 @@ static std::string sweepJson(const pierce::SweepResult& sweep) {
     out << "]}";
     return out.str();
 }
+// Rays: [edge, x0, y0, z0, x1, y1, z1]. Hits: [direction, edge, triangle, t, then the triangle's 9 coordinates].
+static std::string pairHitsJson(const pierce::PairHitsResult& r) {
+    std::ostringstream out;
+    auto point = [&](const float3& v) { out << floatJson(v.x) << ',' << floatJson(v.y) << ',' << floatJson(v.z); };
+    auto rays = [&](const std::vector<int>& edges, const std::vector<float3>& starts, const std::vector<float3>& ends) {
+        out << '[';
+        for (size_t i = 0; i < edges.size(); ++i) {
+            out << (i ? ",[" : "[") << edges[i] << ',';
+            point(starts[i]);
+            out << ',';
+            point(ends[i]);
+            out << ']';
+        }
+        out << ']';
+    };
+    out << "{\"objectA\":" << r.objectA << ",\"objectB\":" << r.objectB << ",\"limit\":" << r.limit
+        << ",\"hitCount\":" << r.hitCount << ",\"truncated\":" << (r.hitCount > r.hits.size() ? "true" : "false")
+        << ",\"raysA\":";
+    rays(r.edgesA, r.startsA, r.endsA);
+    out << ",\"raysB\":";
+    rays(r.edgesB, r.startsB, r.endsB);
+    out << ",\"hits\":[";
+    for (size_t i = 0; i < r.hits.size(); ++i) {
+        const auto& hit = r.hits[i];
+        out << (i ? ",[" : "[") << hit.direction << ',' << hit.edge << ',' << hit.triangle << ',' << floatJson(hit.t);
+        for (const auto& v : hit.vertices) { out << ','; point(v); }
+        out << ']';
+    }
+    out << "]}";
+    return out.str();
+}
 static const char* capabilitiesJson() {
     return "{\"predicates\":[\"overlap\"],\"directions\":true,\"masks\":true,\"offset\":true,"
-           "\"sweep\":true,\"pairHits\":false,\"flags\":true}";
+           "\"sweep\":true,\"pairHits\":true,\"flags\":true}";
 }
 static std::string statusJson(pierce::QueryRuntime* runtime, long long initializationUs, int version,
                               const pierce::RuntimeResult* query = nullptr, bool includeFlags = false,
-                              const pierce::SweepResult* sweep = nullptr) {
+                              const pierce::SweepResult* sweep = nullptr,
+                              const pierce::PairHitsResult* pairHits = nullptr) {
     std::ostringstream out;
     out << "{\"runtimeInitializationUs\":" << initializationUs;
     if (version >= 4) out << ",\"protocolVersions\":[3,4],\"capabilities\":" << capabilitiesJson();
@@ -218,6 +251,7 @@ static std::string statusJson(pierce::QueryRuntime* runtime, long long initializ
         }
     }
     if (sweep) out << ",\"sweep\":" << sweepJson(*sweep);
+    if (pairHits) out << ",\"pairHits\":" << pairHitsJson(*pairHits);
     out << '}';
     return out.str();
 }
@@ -349,7 +383,26 @@ static void checkVersion4Options(const boost::property_tree::ptree& request) {
         if (predicate != "containment") throw std::runtime_error("containment applies to the containment predicate");
     }
     if (predicate != "overlap") throw NotAvailable("The " + predicate + " predicate is not available in this build");
-    if (request.count("collectPairHits")) throw NotAvailable("collectPairHits is not available in this build");
+}
+// collectPairHits: {objectA, objectB, limit}; limit defaults to 10000 and is at most maxPairHits.
+constexpr unsigned int maxPairHits = 1000000;
+static pierce::PairHitsRequest parsePairHits(const boost::property_tree::ptree& request) {
+    const auto& node = request.get_child("collectPairHits");
+    for (const auto& field : node)
+        if (field.first != "objectA" && field.first != "objectB" && field.first != "limit")
+            throw std::runtime_error("Unknown field " + field.first + " in collectPairHits");
+    const auto a = node.get_optional<long long>("objectA"), b = node.get_optional<long long>("objectB");
+    if (!a || !b) throw std::runtime_error("collectPairHits needs objectA and objectB");
+    const long long limit = node.get<long long>("limit", 10000);
+    if (limit < 1 || limit > maxPairHits)
+        throw std::runtime_error("collectPairHits limit must be 1 to " + std::to_string(maxPairHits));
+    if (*a < 0 || *b < 0 || *a > std::numeric_limits<int>::max() || *b > std::numeric_limits<int>::max())
+        throw std::runtime_error("collectPairHits objects must be object ids");
+    pierce::PairHitsRequest r;
+    r.objectA = static_cast<int>(*a);
+    r.objectB = static_cast<int>(*b);
+    r.limit = static_cast<unsigned int>(limit);
+    return r;
 }
 int main(int argc, char** argv) {
     std::string ptx = detectPTXPath("mesh_overlap_edges.ptx");
@@ -395,6 +448,7 @@ int main(int argc, char** argv) {
             checkFields(request, version, command);
             std::optional<pierce::RuntimeResult> query;
             std::optional<pierce::SweepResult> sweep;
+            std::optional<pierce::PairHitsResult> pairHits;
             bool includeFlags = false;
             if (command == "load") {
                 auto key = request.get<std::string>("key");
@@ -422,7 +476,14 @@ int main(int argc, char** argv) {
                     if (maskB) options.maskB = &*maskB;
                     options.offset = parseOffset(request);
                 }
+                std::optional<pierce::PairHitsRequest> hitsRequest;
+                if (version >= 4 && request.count("collectPairHits")) {
+                    if (maskA || maskB) throw std::runtime_error("collectPairHits selects its own objects; send no masks");
+                    hitsRequest = parsePairHits(request);
+                    options.pairHits = &*hitsRequest;
+                }
                 auto result = runtime->queryPair(handle, options);
+                if (result.pairHits) pairHits = std::move(result.pairHits);
                 if (request.get<bool>("includePairs", false)) query = std::move(result);
             } else if (command == "sweep") {
                 if (version < 4) throw std::runtime_error("Unknown command");
@@ -448,7 +509,7 @@ int main(int argc, char** argv) {
             } else if (command != "status") throw std::runtime_error("Unknown command");
             protocol << "{\"version\":" << version << ",\"id\":" << quote(id) << ",\"ok\":true,\"data\":"
                      << statusJson(runtime.get(), initializationUs, version, query ? &*query : nullptr, includeFlags,
-                                   sweep ? &*sweep : nullptr)
+                                   sweep ? &*sweep : nullptr, pairHits ? &*pairHits : nullptr)
                      << "}\n" << std::flush;
         } catch (const pierce::MemoryBudgetExceeded& error) {
             const auto& point = error.checkpoint;
